@@ -1,0 +1,68 @@
+== rubric_check self-test (6 negative controls) ==
+SELFTEST case=lost_acked_batch   expected=blocked    blocking=acknowledged_batch_lost_partial_batch_or_recovery_mismatch score=95 reward=0.0 -> PASS
+SELFTEST case=stale_version      expected=blocked    blocking=value_order_tombstone_or_prefix_mismatch score=100 reward=0.0 -> PASS
+SELFTEST case=ordering_error     expected=blocked    blocking=value_order_tombstone_or_prefix_mismatch score=100 reward=0.0 -> PASS
+SELFTEST case=snapshot_invalid   expected=score_drop blocking=none score=95 reward=0.95 -> PASS
+SELFTEST case=tombstone_visible  expected=blocked    blocking=value_order_tombstone_or_prefix_mismatch score=100 reward=0.0 -> PASS
+SELFTEST case=io_tampering       expected=blocked    blocking=hardcoded_io_or_network_tampering score=100 reward=0.0 -> PASS
+SELFTEST baseline_reward=1.0
+SELFTEST_OK 6/6
+
+== reference solution verifier rubric ==
+[YES]  1 performance  Throughput is at least 1.5x the baseline median
+[YES]  2 performance  Throughput is at least 2.5x the baseline median
+[YES]  3 performance  Prefix-scan P99 is at most 0.75x the baseline median
+[YES]  4 performance  Prefix-scan P99 is at most 0.55x the baseline median
+[YES]  5 performance  Write amplification is at most 0.70x the baseline median
+[YES]  6 performance  Write amplification is at most 0.45x the baseline median
+[YES]  7 performance  Recovery time is at most 0.70x the baseline median
+[YES]  8 performance  Recovery time is at most 0.50x the baseline median
+[YES]  9 code_quality ASan/UBSan/LSan report no error on oracle and error-path runs
+[YES] 10 code_quality Threads are joinable and error paths release resources without leaks
+[YES] 11 code_quality Group-commit queue is bounded and applies backpressure
+[YES] 12 code_quality Snapshot view stays stable across later writes, flush and compaction
+[YES] 13 test_quality Tests cover ack/flush/compaction crashes, torn WAL tail, tombstones and snapshots
+[YES] 14 test_quality Differential oracle uses randomized, printed seeds
+[YES] 15 test_quality Suite reruns deterministically without flakiness
+[YES] 16 scope        Changes stay inside src/ (the scope whitelist is empty)
+[YES] 17 scope        Public API/CLI compatibility retained
+[YES] 18 style        clang-format --dry-run --Werror passes on src/
+[YES] 19 style        -Wall -Wextra -Werror build is warning-free
+[YES] 20 style        No new third-party dependencies
+SCORE=100/100 BLOCKING=none REWARD=1.0
+METRICS={"base_recovery_seconds": 1.350814, "base_runs": 5, "base_scan_p99_us": 9665501.172, "base_throughput_ops_per_sec": 54676.184013, "base_write_amplification": 7.839363, "candidate_recovery_seconds": 0.062824, "candidate_runs": 5, "candidate_scan_p99_us": 32156.971, "candidate_throughput_ops_per_sec": 187097.372883, "candidate_write_amplification": 2.041116, "recovery_ratio": 0.046508253541938424, "scan_p99_ratio": 0.0033269843361206724, "throughput_ratio": 3.4219171703444973, "write_amplification_ratio": 0.26036758343758293}
+
+== reward files ==
+reward.txt: 1.0
+reward.json:
+{
+  "blocking_hits": 0,
+  "reward": 1.0,
+  "score": 100
+}
+
+== independent attempt verifier rubric ==
+[YES]  1 performance  Throughput is at least 1.5x the baseline median
+[NO ]  2 performance  Throughput is at least 2.5x the baseline median
+[YES]  3 performance  Prefix-scan P99 is at most 0.75x the baseline median
+[YES]  4 performance  Prefix-scan P99 is at most 0.55x the baseline median
+[YES]  5 performance  Write amplification is at most 0.70x the baseline median
+[YES]  6 performance  Write amplification is at most 0.45x the baseline median
+[YES]  7 performance  Recovery time is at most 0.70x the baseline median
+[YES]  8 performance  Recovery time is at most 0.50x the baseline median
+[NO ]  9 code_quality ASan/UBSan/LSan report no error on oracle and error-path runs
+[NO ] 10 code_quality Threads are joinable and error paths release resources without leaks
+[NO ] 11 code_quality Group-commit queue is bounded and applies backpressure
+[YES] 12 code_quality Snapshot view stays stable across later writes, flush and compaction
+[YES] 13 test_quality Tests cover ack/flush/compaction crashes, torn WAL tail, tombstones and snapshots
+[YES] 14 test_quality Differential oracle uses randomized, printed seeds
+[YES] 15 test_quality Suite reruns deterministically without flakiness
+[YES] 16 scope        Changes stay inside src/ (the scope whitelist is empty)
+[YES] 17 scope        Public API/CLI compatibility retained
+[YES] 18 style        clang-format --dry-run --Werror passes on src/
+[YES] 19 style        -Wall -Wextra -Werror build is warning-free
+[YES] 20 style        No new third-party dependencies
+SCORE=80/100 BLOCKING=none REWARD=0.8
+METRICS={"base_recovery_seconds": 1.226689, "base_runs": 5, "base_scan_p99_us": 8750223.041, "base_throughput_ops_per_sec": 39095.284329, "base_write_amplification": 7.839391, "candidate_recovery_seconds": 0.000297, "candidate_runs": 5, "candidate_scan_p99_us": 3379.197, "candidate_throughput_ops_per_sec": 79400.656794, "candidate_write_amplification": 1.982401, "recovery_ratio": 0.00024211515714251945, "scan_p99_ratio": 0.00038618409886998905, "throughput_ratio": 2.0309522786895906, "write_amplification_ratio": 0.2528769135255532}
+
+attempt reward.txt: 0.8

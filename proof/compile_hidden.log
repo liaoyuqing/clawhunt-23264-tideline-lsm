@@ -1,0 +1,6 @@
+COMPILE_oracle_test=0
+COMPILE_error_paths_test=0
+COMPILE_crash_worker=0
+COMPILE_queue_stress_test=0
+COMPILE_asan_oracle_test=0
+COMPILE_asan_error_paths_test=0

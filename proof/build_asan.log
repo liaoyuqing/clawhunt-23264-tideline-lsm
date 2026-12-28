@@ -1,0 +1,22 @@
+-- The CXX compiler identification is GNU 12.2.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE  
+-- Configuring done
+-- Generating done
+-- Build files have been written to: /tmp/tmp.lo9Uxnbtg5/build-asan
+[0/2] Re-checking globbed directories...
+[1/8] Building CXX object CMakeFiles/tideline_bench.dir/bench/tideline_bench.cc.o
+[2/8] Building CXX object CMakeFiles/tideline_selftest.dir/tests/selftest.cc.o
+[3/8] Building CXX object CMakeFiles/tideline.dir/src/sst.cc.o
+[4/8] Building CXX object CMakeFiles/tideline.dir/src/wal.cc.o
+[5/8] Building CXX object CMakeFiles/tideline.dir/src/engine.cc.o
+[6/8] Linking CXX static library libtideline.a
+[7/8] Linking CXX executable tideline_bench
+[8/8] Linking CXX executable tideline_selftest
+BUILD_ASAN_EXIT=0

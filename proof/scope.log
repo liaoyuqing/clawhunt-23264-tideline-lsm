@@ -1,0 +1,8 @@
+SCOPE_PATHS_BEGIN
+src/engine.cc
+src/sst.cc
+src/sst.h
+src/wal.cc
+src/wal.h
+SCOPE_PATHS_END
+SCOPE_OK true

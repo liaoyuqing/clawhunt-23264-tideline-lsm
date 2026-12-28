@@ -1,0 +1,25 @@
+schema_version = "1.4"
+
+[task]
+name = "tideline/lsm-14251"
+description = "Optimize a C++20 embedded keyed-state engine (group commit, background flush, indexed prefix scans, durable recovery, compaction) to meet throughput, scan latency, write-amplification and recovery targets under a fixed benchmark."
+authors = [{ name = "Tideline Task Authors" }]
+keywords = ["performance", "c++20", "storage-engine", "lsm", "keyed-state"]
+
+[metadata]
+difficulty = "expert"
+category = "performance-optimization"
+tags = ["c++20", "lsm", "keyed-state", "benchmark", "harbor"]
+language = "cpp"
+
+[verifier]
+timeout_sec = 3600.0
+
+[agent]
+timeout_sec = 14400.0
+
+[environment]
+network_mode = "no-network"
+cpus = 4
+memory_mb = 8192
+storage_mb = 20480

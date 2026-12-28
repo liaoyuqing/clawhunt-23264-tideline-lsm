@@ -1,0 +1,2 @@
+ASAN_ENV=available
+ASAN_WRAP=setarch x86_64 -R

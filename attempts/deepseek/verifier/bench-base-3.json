@@ -1,0 +1,1 @@
+{"ops":5000000,"threads":4,"load_seconds":215.825641,"throughput_ops_per_sec":23166.848833,"write_bytes":5644361728,"logical_bytes":720000000,"write_amplification":7.839391,"scan_count":7,"scan_p50_us":4808318.366000,"scan_p99_us":6319523.799000,"scan_max_us":6319523.799000,"scan_phase_seconds":9.525831,"compact_seconds":0.000002,"recovery_seconds":1.418778,"peak_rss_kb":426676}

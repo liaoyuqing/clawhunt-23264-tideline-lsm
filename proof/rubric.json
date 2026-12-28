@@ -1,0 +1,164 @@
+{
+  "blocking": [],
+  "items": [
+    {
+      "area": "performance",
+      "criterion": "Throughput is at least 1.5x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 1,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Throughput is at least 2.5x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 2,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Prefix-scan P99 is at most 0.75x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 3,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Prefix-scan P99 is at most 0.55x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 4,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Write amplification is at most 0.70x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 5,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Write amplification is at most 0.45x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 6,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Recovery time is at most 0.70x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 7,
+      "passed": true
+    },
+    {
+      "area": "performance",
+      "criterion": "Recovery time is at most 0.50x the baseline median",
+      "evidence": "throughput_ratio=3.4219 (>=1.5 / >=2.5); scan_p99_ratio=0.0033 (<=0.75 / <=0.55); write_amp_ratio=0.2604 (<=0.70 / <=0.45); recovery_ratio=0.0465 (<=0.70 / <=0.50); medians over 5 baseline and 5 candidate runs",
+      "id": 8,
+      "passed": true
+    },
+    {
+      "area": "code_quality",
+      "criterion": "ASan/UBSan/LSan report no error on oracle and error-path runs",
+      "evidence": "sanitizer exits must be 0 with no sanitizer marker (or UBSan fallback when the host blocks ASan)",
+      "id": 9,
+      "passed": true
+    },
+    {
+      "area": "code_quality",
+      "criterion": "Threads are joinable and error paths release resources without leaks",
+      "evidence": "ERROR_PATHS_OK + SELFTEST OK + clean sanitizer error-path run",
+      "id": 10,
+      "passed": true
+    },
+    {
+      "area": "code_quality",
+      "criterion": "Group-commit queue is bounded and applies backpressure",
+      "evidence": "QUEUE_STRESS_OK plus a bounded pending/queue limit in src/",
+      "id": 11,
+      "passed": true
+    },
+    {
+      "area": "code_quality",
+      "criterion": "Snapshot view stays stable across later writes, flush and compaction",
+      "evidence": "SNAPSHOT_OK in both oracle runs and SNAPSHOT_CONCURRENT_OK in the stress log",
+      "id": 12,
+      "passed": true
+    },
+    {
+      "area": "test_quality",
+      "criterion": "Tests cover ack/flush/compaction crashes, torn WAL tail, tombstones and snapshots",
+      "evidence": "crash markers/torn tail + tombstones= in oracle log",
+      "id": 13,
+      "passed": true
+    },
+    {
+      "area": "test_quality",
+      "criterion": "Differential oracle uses randomized, printed seeds",
+      "evidence": "seeds>=100, base_seed printed, SplitMix64 present in oracle_test.cc",
+      "id": 14,
+      "passed": true
+    },
+    {
+      "area": "test_quality",
+      "criterion": "Suite reruns deterministically without flakiness",
+      "evidence": "oracle checksum identical across two runs",
+      "id": 15,
+      "passed": true
+    },
+    {
+      "area": "scope",
+      "criterion": "Changes stay inside src/ (the scope whitelist is empty)",
+      "evidence": "git diff against the baseline commit plus untracked files must all be under src/",
+      "id": 16,
+      "passed": true
+    },
+    {
+      "area": "scope",
+      "criterion": "Public API/CLI compatibility retained",
+      "evidence": "protected header hash OK + SELFTEST OK + oracle pass",
+      "id": 17,
+      "passed": true
+    },
+    {
+      "area": "style",
+      "criterion": "clang-format --dry-run --Werror passes on src/",
+      "evidence": "CLANG_FORMAT_EXIT=0\n",
+      "id": 18,
+      "passed": true
+    },
+    {
+      "area": "style",
+      "criterion": "-Wall -Wextra -Werror build is warning-free",
+      "evidence": "candidate build exit 0 and no warning lines",
+      "id": 19,
+      "passed": true
+    },
+    {
+      "area": "style",
+      "criterion": "No new third-party dependencies",
+      "evidence": "DEPS_SCAN_OK and protected CMakeLists hash OK",
+      "id": 20,
+      "passed": true
+    }
+  ],
+  "max_score": 100,
+  "metrics": {
+    "base_recovery_seconds": 1.350814,
+    "base_runs": 5,
+    "base_scan_p99_us": 9665501.172,
+    "base_throughput_ops_per_sec": 54676.184013,
+    "base_write_amplification": 7.839363,
+    "candidate_recovery_seconds": 0.062824,
+    "candidate_runs": 5,
+    "candidate_scan_p99_us": 32156.971,
+    "candidate_throughput_ops_per_sec": 187097.372883,
+    "candidate_write_amplification": 2.041116,
+    "recovery_ratio": 0.046508253541938424,
+    "scan_p99_ratio": 0.0033269843361206724,
+    "throughput_ratio": 3.4219171703444973,
+    "write_amplification_ratio": 0.26036758343758293
+  },
+  "reward": 1.0,
+  "score": 100
+}

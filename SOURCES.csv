@@ -1,0 +1,11 @@
+id,artifact,author,created,origin,generation,seed_or_parameters,license,notes
+1,task statement (instruction.md),Tideline Task Authors,2026-12-29,original,hand-authored for this delivery,none,MIT,defines API semantics and targets
+2,starting implementation (environment/src/src),Tideline Task Authors,2026-12-29,original,hand-authored C++20,benchmark seeds 14251 + thread offsets,MIT,deliberately slow but correct baseline
+3,reference implementation (solution/reference.patch),Tideline Task Authors,2026-12-29,original,hand-authored C++20,group commit plus four memtable shards,MIT,reference solution kept as a patch
+4,benchmark (environment/src/bench/tideline_bench.cc),Tideline Task Authors,2026-12-29,original,deterministic PCG-style splitmix64 workload,seed 14251; 5M ops; 4 threads; batch 8192; 32 prefixes,MIT,protected file
+5,hidden tests (tests/*.cc, tests/*.sh),Tideline Task Authors,2026-12-29,original,hand-authored differential and crash tests,oracle base seed 14251; 100 seeds x 400 ops,MIT,not present in the solver environment
+6,rubric checker (tests/rubric_check.py),Tideline Task Authors,2026-12-29,original,20 binary items plus 6 self-test counterexamples,none,MIT,also writes Harbor reward files
+7,rubric and blocking criteria documents (docs),Tideline Task Authors,2026-12-29,original,hand-authored from the verifier implementation,none,MIT,mirrors tests/rubric_check.py
+8,strong-model attempt (attempts/deepseek),DeepSeek solver subagent via Tideline Task Authors,2026-12-29,original model output,independent context given instruction and baseline only,see solver-notes.md,MIT,artifacts kept whether or not targets are met
+9,license texts (licenses),Free Software Foundation,1991-2022,third-party verbatim,downloaded from gnu.org and the GCC mirror,none,GPL-3.0-or-later and GCC Runtime Library Exception 3.1,unmodified license texts
+10,proof logs (proof),Tideline Task Authors,2026-12-29,original machine output,produced by the verifier and benchmark,see file names,MIT,raw command output with exit codes

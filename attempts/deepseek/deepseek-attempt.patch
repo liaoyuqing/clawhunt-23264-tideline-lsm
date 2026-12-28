@@ -1,0 +1,1906 @@
+diff --git a/src/engine.cc b/src/engine.cc
+index 5b3325d..8b98277 100644
+--- a/src/engine.cc
++++ b/src/engine.cc
+@@ -1,15 +1,24 @@
+-// Baseline Tideline engine: one global mutex covers WAL fsync, memtable updates, reads,
+-// synchronous flushes and whole-set compactions. Correct but deliberately slow.
++// Tideline engine: group-commit WAL, background memtable flushing, non-blocking indexed
++// scans and merge-based compaction. A short mutex protects only metadata and the active
++// memtable; WAL fsyncs, table writes and merges happen outside it.
+ #include "tideline/tideline.h"
+ 
++#include <dirent.h>
++#include <sys/stat.h>
++
+ #include <algorithm>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
++#include <deque>
+ #include <filesystem>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <string_view>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -25,13 +34,20 @@ constexpr const char* kWalFileName = "wal.log";
+ constexpr const char* kSstPrefix = "sst-";
+ constexpr const char* kSstSuffix = ".sst";
+ 
+-bool IsSstName(const std::string& name) {
+-  if (name.size() <= 4 || name.rfind(kSstPrefix, 0) != 0) return false;
+-  return name.compare(name.size() - 4, 4, kSstSuffix) == 0;
++bool IsSstName(std::string_view name) {
++  if (name.size() <= 8 || name.substr(0, 4) != kSstPrefix ||
++      name.substr(name.size() - 4) != kSstSuffix) {
++    return false;
++  }
++  for (size_t i = 4; i + 4 < name.size(); ++i) {
++    if (name[i] < '0' || name[i] > '9')
++      return false;
++  }
++  return true;
+ }
+ 
+-uint64_t ParseSstId(const std::string& name) {
+-  return static_cast<uint64_t>(std::strtoull(name.c_str() + 4, nullptr, 10));
++uint64_t ParseSstId(std::string_view name) {
++  return static_cast<uint64_t>(std::strtoull(std::string(name.substr(4)).c_str(), nullptr, 10));
+ }
+ 
+ std::string SstPath(const std::string& dir, uint64_t id) {
+@@ -40,28 +56,97 @@ std::string SstPath(const std::string& dir, uint64_t id) {
+   return dir + "/" + buffer;
+ }
+ 
+-class BaselineSnapshot : public Snapshot {
++bool HasPrefix(std::string_view key, std::string_view prefix) {
++  return key.size() >= prefix.size() && key.compare(0, prefix.size(), prefix) == 0;
++}
++
++Status ClosedStatus() {
++  return Status(StatusCode::kClosed, "engine is closed");
++}
++
++// K-way merge of an in-memory view (newest) and SST iterators (newest first).
++Status ScanMerged(const MemMap& mem_view, const std::vector<std::shared_ptr<Sst>>& ssts,
++                  std::string_view prefix, size_t limit,
++                  std::vector<std::pair<std::string, std::string>>* out) {
++  out->clear();
++  std::vector<SstIterator> iters;
++  iters.reserve(ssts.size());
++  for (auto sst = ssts.rbegin(); sst != ssts.rend(); ++sst) {
++    SstIterator it;
++    Status status = (*sst)->MakeIterator(prefix, &it);
++    if (!status.ok())
++      return status;
++    if (it.Valid())
++      iters.push_back(std::move(it));
++  }
++  auto mem_it = mem_view.lower_bound(prefix);
++  const auto mem_end = mem_view.end();
++  while (out->size() < limit) {
++    const std::string* min_key = nullptr;
++    if (mem_it != mem_end && HasPrefix(mem_it->first, prefix))
++      min_key = &mem_it->first;
++    for (const SstIterator& it : iters) {
++      if (it.Valid() && (min_key == nullptr || it.key() < *min_key))
++        min_key = &it.key();
++    }
++    if (min_key == nullptr)
++      break;
++    if (!HasPrefix(*min_key, prefix))
++      break;
++    std::string key = *min_key;
++    bool have = false;
++    MemEntry winner;
++    if (mem_it != mem_end && mem_it->first == key) {
++      winner = mem_it->second;
++      have = true;
++      ++mem_it;
++    }
++    for (SstIterator& it : iters) {
++      if (it.Valid() && it.key() == key) {
++        if (!have) {
++          winner = it.entry();
++          have = true;
++        }
++        it.Next();
++      }
++    }
++    if (have && !winner.deleted) {
++      out->emplace_back(std::move(key), std::move(winner.value));
++    }
++  }
++  return Status::OK();
++}
++
++class EngineSnapshot : public Snapshot {
+  public:
+-  BaselineSnapshot(MemMap mem, std::vector<std::shared_ptr<Sst>> ssts)
++  EngineSnapshot(std::shared_ptr<const MemMap> mem, std::vector<std::shared_ptr<Sst>> ssts)
+       : mem_(std::move(mem)), ssts_(std::move(ssts)) {}
+ 
+   Status Get(std::string_view key, std::string* value, bool* found) const override {
++    if (key.empty() || key.size() > kMaxKeyBytes || found == nullptr) {
++      return Status::InvalidArgument("invalid key or output pointer");
++    }
+     *found = false;
+-    auto it = mem_.find(std::string(key));
+-    if (it != mem_.end()) {
+-      if (it->second.deleted) return Status::OK();
+-      *value = it->second.value;
++    auto it = mem_->find(key);
++    if (it != mem_->end()) {
++      if (it->second.deleted)
++        return Status::OK();
++      if (value != nullptr)
++        *value = it->second.value;
+       *found = true;
+       return Status::OK();
+     }
+     for (auto sst = ssts_.rbegin(); sst != ssts_.rend(); ++sst) {
+       MemEntry entry;
+       bool hit = false;
+-      Status status = (*sst)->Get(std::string(key), &entry, &hit);
+-      if (!status.ok()) return status;
++      Status status = (*sst)->Get(key, &entry, &hit);
++      if (!status.ok())
++        return status;
+       if (hit) {
+-        if (entry.deleted) return Status::OK();
+-        *value = entry.value;
++        if (entry.deleted)
++          return Status::OK();
++        if (value != nullptr)
++          *value = entry.value;
+         *found = true;
+         return Status::OK();
+       }
+@@ -71,95 +156,111 @@ class BaselineSnapshot : public Snapshot {
+ 
+   Status ScanPrefix(std::string_view prefix, size_t limit,
+                     std::vector<std::pair<std::string, std::string>>* out) const override {
++    if (out == nullptr)
++      return Status::InvalidArgument("out is null");
++    if (prefix.size() > kMaxKeyBytes)
++      return Status::InvalidArgument("prefix too long");
+     out->clear();
+-    if (limit == 0) return Status::OK();
+-    MemMap merged;
+-    const std::string prefix_string(prefix);
+-    for (const auto& sst : ssts_) {
+-      Status status = sst->ForEach([&merged, &prefix_string](const std::string& key,
+-                                                            const MemEntry& entry) {
+-        if (key.size() >= prefix_string.size() &&
+-            key.compare(0, prefix_string.size(), prefix_string) == 0) {
+-          merged[key] = entry;
+-        }
+-        return true;
+-      });
+-      if (!status.ok()) return status;
+-    }
+-    auto mem_it = mem_.lower_bound(prefix_string);
+-    while (mem_it != mem_.end() && mem_it->first.size() >= prefix_string.size() &&
+-           mem_it->first.compare(0, prefix_string.size(), prefix_string) == 0) {
+-      merged[mem_it->first] = mem_it->second;
+-      ++mem_it;
+-    }
+-    auto it = merged.lower_bound(prefix_string);
+-    for (; it != merged.end() && out->size() < limit; ++it) {
+-      if (it->first.size() < prefix.size() ||
+-          it->first.compare(0, prefix.size(), prefix.data(), prefix.size()) != 0) {
+-        break;
+-      }
+-      if (!it->second.deleted) out->emplace_back(it->first, it->second.value);
+-    }
+-    return Status::OK();
++    if (limit == 0)
++      return Status::OK();
++    return ScanMerged(*mem_, ssts_, prefix, limit, out);
+   }
+ 
+  private:
+-  MemMap mem_;
++  std::shared_ptr<const MemMap> mem_;
+   std::vector<std::shared_ptr<Sst>> ssts_;
+ };
+ 
+-class BaselineEngine : public Engine {
++class TidelineEngine : public Engine {
+  public:
+-  explicit BaselineEngine(std::string dir) : dir_(std::move(dir)) {}
+-  ~BaselineEngine() override {
+-    if (wal_) wal_->Close();
++  explicit TidelineEngine(std::string dir) : dir_(std::move(dir)) {}
++  ~TidelineEngine() override {
++    Close();
+   }
+ 
+   Status Init() {
+-    std::error_code ec;
+-    std::filesystem::create_directories(dir_, ec);
+-    if (ec || !std::filesystem::is_directory(dir_)) {
+-      return Status::IOError("cannot create or open database directory " + dir_);
++    struct stat st {};
++    if (::stat(dir_.c_str(), &st) != 0) {
++      std::error_code ec;
++      std::filesystem::create_directories(dir_, ec);
++      if (ec || ::stat(dir_.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
++        return Status::IOError("cannot create or open database directory " + dir_);
++      }
++    } else if (!S_ISDIR(st.st_mode)) {
++      return Status::IOError("database path is not a directory " + dir_);
++    }
++    DIR* dir = ::opendir(dir_.c_str());
++    if (dir == nullptr)
++      return ErrnoStatus("opendir " + dir_, errno);
++    std::vector<uint64_t> ids;
++    bool wal_exists = false;
++    while (struct dirent* entry = ::readdir(dir)) {
++      const std::string_view name(entry->d_name);
++      if (IsSstName(name)) {
++        ids.push_back(ParseSstId(name));
++      } else if (name == kWalFileName) {
++        wal_exists = true;
++      }
+     }
+-    std::vector<std::string> names;
+-    for (auto it = std::filesystem::directory_iterator(dir_, ec);
+-         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+-      if (it->is_regular_file(ec)) names.push_back(it->path().filename().string());
++    ::closedir(dir);
++    std::sort(ids.begin(), ids.end());
++    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++    for (uint64_t id : ids) {
++      auto sst = Sst::Open(SstPath(dir_, id));
++      if (!sst)
++        return Status::Corruption("unreadable table in " + dir_);
++      ssts_.push_back(std::move(sst));
++      next_file_id_ = std::max(next_file_id_, id + 1);
+     }
+-    if (ec) return Status::IOError("cannot list database directory " + dir_);
+-    std::sort(names.begin(), names.end());
+-    for (const std::string& name : names) {
+-      if (!IsSstName(name)) continue;
+-      auto sst = Sst::Open(dir_ + "/" + name);
+-      if (!sst) return Status::Corruption("unreadable table " + name);
+-      ssts_.push_back(sst);
+-      next_file_id_ = std::max(next_file_id_, ParseSstId(name) + 1);
++    mem_ = std::make_shared<MemMap>();
++    next_seq_ = 1;
++    if (wal_exists) {
++      const std::string wal_path = dir_ + "/" + kWalFileName;
++      struct stat wst {};
++      const bool non_empty = ::stat(wal_path.c_str(), &wst) == 0 && wst.st_size > 0;
++      if (non_empty) {
++        Status status = Wal::Replay(
++            wal_path,
++            [this](uint64_t, const WriteBatch& batch) {
++              for (const WriteBatch::Op& op : batch.ops()) {
++                InsertMemLocked(op.key, MemEntry{op.value, op.deleted});
++              }
++            },
++            &next_seq_);
++        if (!status.ok())
++          return status;
++      }
+     }
+-    Status status = Wal::Replay(
+-        dir_ + "/" + kWalFileName,
+-        [this](uint64_t, const WriteBatch& batch) {
+-          for (const WriteBatch::Op& op : batch.ops()) {
+-            InsertMem(op.key, MemEntry{op.value, op.deleted});
+-          }
+-        },
+-        &next_seq_);
+-    if (!status.ok()) return status;
+     wal_ = std::make_unique<Wal>();
+     return wal_->Open(dir_);
+   }
+ 
+   Status Write(const WriteBatch& batch, bool sync) override {
+-    if (!ValidateBatch(batch).ok()) return ValidateBatch(batch);
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status(StatusCode::kClosed, "engine is closed");
+-    if (batch.empty()) return Status::OK();
++    Status valid = ValidateBatch(batch);
++    if (!valid.ok())
++      return valid;
++    std::string record;
++    if (!batch.empty())
++      record = Wal::EncodeRecord(batch);
++    std::unique_lock<std::mutex> lock(mu_);
++    if (closed_)
++      return ClosedStatus();
++    if (batch.empty())
++      return Status::OK();
+     const uint64_t seq = next_seq_;
+     next_seq_ += batch.Count();
+-    Status status = wal_->AppendBatch(batch, seq, sync);
+-    if (!status.ok()) return status;
+-    for (const WriteBatch::Op& op : batch.ops()) InsertMem(op.key, MemEntry{op.value, op.deleted});
+-    if (mem_bytes_ >= kMemtableLimitBytes) status = FlushLocked();
+-    return status;
++    Wal::SetSequence(&record, seq);
++    uint64_t ticket = 0;
++    Status status = wal_->Append(std::move(record), sync, &ticket);
++    if (!status.ok())
++      return status;
++    for (const WriteBatch::Op& op : batch.ops()) {
++      InsertMemLocked(op.key, MemEntry{op.value, op.deleted});
++    }
++    if (mem_bytes_ >= kMemtableLimitBytes)
++      RotateMemtableLocked();
++    lock.unlock();
++    return wal_->Wait(ticket, sync);
+   }
+ 
+   Status Put(std::string_view key, std::string_view value, bool sync) override {
+@@ -178,25 +279,45 @@ class BaselineEngine : public Engine {
+     if (key.empty() || key.size() > kMaxKeyBytes || found == nullptr) {
+       return Status::InvalidArgument("invalid key or output pointer");
+     }
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status(StatusCode::kClosed, "engine is closed");
+-    *found = false;
+-    const std::string owned_key(key);
+-    auto it = mem_.find(owned_key);
+-    if (it != mem_.end()) {
+-      if (it->second.deleted) return Status::OK();
+-      if (value != nullptr) *value = it->second.value;
+-      *found = true;
+-      return Status::OK();
++    std::vector<std::shared_ptr<Sst>> ssts;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (closed_)
++        return ClosedStatus();
++      *found = false;
++      auto it = mem_->find(key);
++      if (it != mem_->end()) {
++        if (it->second.deleted)
++          return Status::OK();
++        if (value != nullptr)
++          *value = it->second.value;
++        *found = true;
++        return Status::OK();
++      }
++      for (auto rit = imm_.rbegin(); rit != imm_.rend(); ++rit) {
++        auto jt = rit->map->find(key);
++        if (jt != rit->map->end()) {
++          if (jt->second.deleted)
++            return Status::OK();
++          if (value != nullptr)
++            *value = jt->second.value;
++          *found = true;
++          return Status::OK();
++        }
++      }
++      ssts = ssts_;
+     }
+-    for (auto sst = ssts_.rbegin(); sst != ssts_.rend(); ++sst) {
++    for (auto sst = ssts.rbegin(); sst != ssts.rend(); ++sst) {
+       MemEntry entry;
+       bool hit = false;
+-      Status status = (*sst)->Get(owned_key, &entry, &hit);
+-      if (!status.ok()) return status;
++      Status status = (*sst)->Get(key, &entry, &hit);
++      if (!status.ok())
++        return status;
+       if (hit) {
+-        if (entry.deleted) return Status::OK();
+-        if (value != nullptr) *value = entry.value;
++        if (entry.deleted)
++          return Status::OK();
++        if (value != nullptr)
++          *value = entry.value;
+         *found = true;
+         return Status::OK();
+       }
+@@ -206,144 +327,266 @@ class BaselineEngine : public Engine {
+ 
+   Status ScanPrefix(std::string_view prefix, size_t limit,
+                     std::vector<std::pair<std::string, std::string>>* out) const override {
+-    if (out == nullptr) return Status::InvalidArgument("out is null");
+-    if (prefix.size() > kMaxKeyBytes) return Status::InvalidArgument("prefix too long");
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status(StatusCode::kClosed, "engine is closed");
+-    out->clear();
+-    if (limit == 0) return Status::OK();
+-    MemMap merged;
+-    const std::string prefix_string(prefix);
+-    for (const auto& sst : ssts_) {
+-      Status status = sst->ForEach([&merged, &prefix_string](const std::string& key,
+-                                                            const MemEntry& entry) {
+-        if (key.size() >= prefix_string.size() &&
+-            key.compare(0, prefix_string.size(), prefix_string) == 0) {
+-          merged[key] = entry;
++    if (out == nullptr)
++      return Status::InvalidArgument("out is null");
++    if (prefix.size() > kMaxKeyBytes)
++      return Status::InvalidArgument("prefix too long");
++    MemMap view;
++    std::vector<std::shared_ptr<Sst>> ssts;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (closed_)
++        return ClosedStatus();
++      out->clear();
++      if (limit == 0)
++        return Status::OK();
++      auto add_range = [&view, prefix](const MemMap& map) {
++        auto it = map.lower_bound(prefix);
++        while (it != map.end() && HasPrefix(it->first, prefix)) {
++          view.insert_or_assign(it->first, it->second);
++          ++it;
+         }
+-        return true;
+-      });
+-      if (!status.ok()) return status;
++      };
++      for (const Imm& imm : imm_)
++        add_range(*imm.map);
++      add_range(*mem_);
++      ssts = ssts_;
+     }
+-    auto mem_it = mem_.lower_bound(prefix_string);
+-    while (mem_it != mem_.end() && mem_it->first.size() >= prefix_string.size() &&
+-           mem_it->first.compare(0, prefix_string.size(), prefix_string) == 0) {
+-      merged[mem_it->first] = mem_it->second;
+-      ++mem_it;
+-    }
+-    auto it = merged.lower_bound(prefix_string);
+-    for (; it != merged.end() && out->size() < limit; ++it) {
+-      if (it->first.size() < prefix.size() ||
+-          it->first.compare(0, prefix.size(), prefix.data(), prefix.size()) != 0) {
+-        break;
+-      }
+-      if (!it->second.deleted) out->emplace_back(it->first, it->second.value);
+-    }
+-    return Status::OK();
++    return ScanMerged(view, ssts, prefix, limit, out);
+   }
+ 
+   std::unique_ptr<Snapshot> CreateSnapshot() const override {
+     std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return nullptr;
+-    return std::make_unique<BaselineSnapshot>(mem_, ssts_);
++    if (closed_)
++      return nullptr;
++    auto view = std::make_shared<MemMap>();
++    for (const Imm& imm : imm_) {
++      for (const auto& [key, entry] : *imm.map)
++        view->insert_or_assign(key, entry);
++    }
++    for (const auto& [key, entry] : *mem_)
++      view->insert_or_assign(key, entry);
++    return std::make_unique<EngineSnapshot>(std::move(view), ssts_);
+   }
+ 
+   Status Flush() override {
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status(StatusCode::kClosed, "engine is closed");
+-    return FlushLocked();
++    std::unique_lock<std::mutex> lock(mu_);
++    if (closed_)
++      return ClosedStatus();
++    uint64_t target = imm_.empty() ? 0 : imm_.back().id;
++    if (mem_ && !mem_->empty()) {
++      target = ++imm_id_;
++      imm_.push_back(Imm{mem_, target, next_file_id_++});
++      mem_ = std::make_shared<MemMap>();
++      mem_bytes_ = 0;
++      StartFlushThreadLocked();
++      flush_cv_.notify_all();
++    }
++    flush_cv_.wait(lock, [this, target] { return imm_.empty() || imm_.front().id > target; });
++    if (!flush_error_.ok())
++      return flush_error_;
++    if (imm_.empty() && mem_->empty()) {
++      Status status = wal_->Reset();
++      if (!status.ok())
++        return status;
++    }
++    return Status::OK();
+   }
+ 
+   Status Compact() override {
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status(StatusCode::kClosed, "engine is closed");
+-    return CompactLocked();
++    std::lock_guard<std::mutex> compact_lock(compact_mu_);
++    std::vector<std::shared_ptr<Sst>> sources;
++    uint64_t file_id = 0;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      if (closed_)
++        return ClosedStatus();
++      if (ssts_.size() < 2)
++        return Status::OK();
++      sources = ssts_;
++      file_id = next_file_id_++;
++    }
++    const std::string final_path = SstPath(dir_, file_id);
++    Status status = Sst::MergeFiles(final_path, final_path + ".tmp", sources);
++    if (!status.ok())
++      return status;
++    auto merged = Sst::Open(final_path);
++    if (!merged)
++      return Status::Corruption("cannot reopen compacted table");
++    bool installed = false;
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      const bool is_prefix =
++          ssts_.size() >= sources.size() &&
++          std::equal(sources.begin(), sources.end(), ssts_.begin(),
++                     [](const std::shared_ptr<Sst>& a, const std::shared_ptr<Sst>& b) {
++                       return a.get() == b.get();
++                     });
++      if (is_prefix) {
++        std::vector<std::shared_ptr<Sst>> updated;
++        updated.reserve(1 + ssts_.size() - sources.size());
++        updated.push_back(std::move(merged));
++        for (size_t i = sources.size(); i < ssts_.size(); ++i)
++          updated.push_back(ssts_[i]);
++        ssts_ = std::move(updated);
++        installed = true;
++      }
++    }
++    if (!installed) {
++      ::unlink(final_path.c_str());
++      return Status::OK();
++    }
++    for (const auto& old : sources)
++      ::unlink(old->path().c_str());
++    return Status::OK();
+   }
+ 
+   Status Close() override {
+-    std::lock_guard<std::mutex> lock(mu_);
+-    if (closed_) return Status::OK();
+-    // A clean shutdown leaves the memtable in the WAL; recovery rebuilds it on the next Open.
+-    if (wal_) wal_->Close();
++    std::lock_guard<std::mutex> compact_lock(compact_mu_);
++    std::unique_lock<std::mutex> lock(mu_);
++    if (closed_)
++      return Status::OK();
+     closed_ = true;
+-    return Status::OK();
++    return CloseLocked(&lock);
+   }
+ 
+  private:
++  struct Imm {
++    std::shared_ptr<MemMap> map;
++    uint64_t id = 0;
++    uint64_t file_id = 0;
++  };
++
+   static Status ValidateBatch(const WriteBatch& batch) {
+-    if (batch.Count() > kMaxBatchOps) return Status::InvalidArgument("batch too large");
++    if (batch.Count() > kMaxBatchOps)
++      return Status::InvalidArgument("batch too large");
+     for (const WriteBatch::Op& op : batch.ops()) {
+       if (op.key.empty() || op.key.size() > kMaxKeyBytes) {
+         return Status::InvalidArgument("invalid key length");
+       }
+-      if (op.value.size() > kMaxValueBytes) return Status::InvalidArgument("value too large");
++      if (op.value.size() > kMaxValueBytes)
++        return Status::InvalidArgument("value too large");
+     }
+     return Status::OK();
+   }
+ 
+-  void InsertMem(const std::string& key, MemEntry entry) {
+-    auto it = mem_.find(key);
+-    if (it != mem_.end()) {
++  void InsertMemLocked(const std::string& key, MemEntry entry) {
++    auto it = mem_->find(key);
++    if (it != mem_->end()) {
+       mem_bytes_ -= it->second.value.size();
+       it->second = std::move(entry);
+       mem_bytes_ += it->second.value.size();
+     } else {
+       mem_bytes_ += key.size() + entry.value.size() + 16;
+-      mem_.emplace(key, std::move(entry));
++      mem_->emplace(key, std::move(entry));
+     }
+   }
+ 
+-  Status FlushLocked() {
+-    if (mem_.empty()) return Status::OK();
+-    const uint64_t id = next_file_id_++;
+-    const std::string final_path = SstPath(dir_, id);
+-    Status status = Sst::WriteFile(final_path, final_path + ".tmp", mem_);
+-    if (!status.ok()) return status;
+-    auto sst = Sst::Open(final_path);
+-    if (!sst) return Status::Corruption("cannot reopen freshly written table");
+-    ssts_.push_back(std::move(sst));
+-    mem_.clear();
++  void StartFlushThreadLocked() {
++    if (flush_thread_started_)
++      return;
++    flush_thread_started_ = true;
++    flush_stop_ = false;
++    flush_thread_ = std::thread([this] { FlushLoop(); });
++  }
++
++  void RotateMemtableLocked() {
++    if (!mem_ || mem_->empty())
++      return;
++    imm_.push_back(Imm{mem_, ++imm_id_, next_file_id_++});
++    mem_ = std::make_shared<MemMap>();
+     mem_bytes_ = 0;
+-    if (ssts_.size() >= 2) {
+-      Status compacted = CompactLocked();
+-      if (!compacted.ok()) return compacted;
++    StartFlushThreadLocked();
++    flush_cv_.notify_all();
++  }
++
++  void FlushLoop() {
++    std::unique_lock<std::mutex> lock(mu_);
++    while (true) {
++      flush_cv_.wait(lock, [this] { return !imm_.empty() || flush_stop_; });
++      if (imm_.empty()) {
++        if (flush_stop_)
++          break;
++        continue;
++      }
++      Imm job = imm_.front();
++      lock.unlock();
++      const std::string final_path = SstPath(dir_, job.file_id);
++      Status status = Sst::WriteFile(final_path, final_path + ".tmp", *job.map);
++      std::shared_ptr<Sst> sst;
++      if (status.ok()) {
++        sst = Sst::Open(final_path);
++        if (!sst)
++          status = Status::Corruption("cannot reopen freshly written table");
++      }
++      lock.lock();
++      if (status.ok()) {
++        ssts_.push_back(std::move(sst));
++      } else if (flush_error_.ok()) {
++        flush_error_ = status;
++      }
++      auto it = std::find_if(imm_.begin(), imm_.end(),
++                             [&job](const Imm& candidate) { return candidate.id == job.id; });
++      if (it != imm_.end())
++        imm_.erase(it);
++      flush_cv_.notify_all();
++      if (flush_stop_ && imm_.empty())
++        break;
+     }
+-    // The flushed records are durable in the new table, so the single WAL file can be reused.
+-    return wal_->Truncate();
+   }
+ 
+-  Status CompactLocked() {
+-    if (ssts_.size() < 2) return Status::OK();
+-    const uint64_t id = next_file_id_++;
+-    const std::string final_path = SstPath(dir_, id);
+-    Status status = Sst::ConcatFiles(final_path, final_path + ".tmp", ssts_);
+-    if (!status.ok()) return status;
+-    auto sst = Sst::Open(final_path);
+-    if (!sst) return Status::Corruption("cannot reopen compacted table");
+-    // Tables being replaced are unlinked immediately. Readers that still hold the old Sst
+-    // shared_ptr (snapshots, or an in-flight reader) keep reading through the open descriptor.
+-    for (const auto& old : ssts_) ::unlink(old->path().c_str());
+-    ssts_.clear();
+-    ssts_.push_back(std::move(sst));
+-    return Status::OK();
++  Status CloseLocked(std::unique_lock<std::mutex>* lock) {
++    if (mem_ && !mem_->empty()) {
++      imm_.push_back(Imm{mem_, ++imm_id_, next_file_id_++});
++      mem_ = std::make_shared<MemMap>();
++      mem_bytes_ = 0;
++      StartFlushThreadLocked();
++      flush_cv_.notify_all();
++    }
++    if (flush_thread_started_) {
++      flush_cv_.wait(*lock, [this] { return imm_.empty(); });
++      flush_stop_ = true;
++      flush_cv_.notify_all();
++      lock->unlock();
++      if (flush_thread_.joinable())
++        flush_thread_.join();
++      lock->lock();
++    }
++    Status status = flush_error_;
++    if (status.ok() && imm_.empty() && mem_->empty()) {
++      Status reset = wal_->Reset();
++      if (!reset.ok())
++        status = reset;
++    }
++    wal_->Close();
++    return status;
+   }
+ 
+   std::string dir_;
+   mutable std::mutex mu_;
+-  MemMap mem_;
++  std::mutex compact_mu_;
++  std::condition_variable flush_cv_;
++  std::shared_ptr<MemMap> mem_;
+   size_t mem_bytes_ = 0;
++  std::deque<Imm> imm_;
+   std::vector<std::shared_ptr<Sst>> ssts_;
+   std::unique_ptr<Wal> wal_;
+   uint64_t next_file_id_ = 1;
+   uint64_t next_seq_ = 1;
++  uint64_t imm_id_ = 0;
+   bool closed_ = false;
++  bool flush_thread_started_ = false;
++  bool flush_stop_ = false;
++  std::thread flush_thread_;
++  Status flush_error_;
+ };
+ 
+ }  // namespace
+ 
+ Status Engine::Open(const std::string& dir, std::unique_ptr<Engine>* out) {
+-  if (out == nullptr) return Status::InvalidArgument("out is null");
+-  auto engine = std::make_unique<BaselineEngine>(dir);
++  if (out == nullptr)
++    return Status::InvalidArgument("out is null");
++  auto engine = std::make_unique<TidelineEngine>(dir);
+   Status status = engine->Init();
+   if (!status.ok()) {
+     out->reset();
+diff --git a/src/fs_util.h b/src/fs_util.h
+index 85dcdd3..5ebec3b 100644
+--- a/src/fs_util.h
++++ b/src/fs_util.h
+@@ -1,12 +1,12 @@
+ // Small POSIX helpers shared by the storage layers.
+ #pragma once
+ 
+-#include <cerrno>
+-#include <cstring>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++#include <cerrno>
++#include <cstring>
+ 
+ #include <filesystem>
+ #include <string>
+@@ -25,10 +25,12 @@ inline Status WriteAll(int fd, const void* data, size_t length) {
+   while (remaining > 0) {
+     ssize_t written = ::write(fd, cursor, remaining);
+     if (written < 0) {
+-      if (errno == EINTR) continue;
++      if (errno == EINTR)
++        continue;
+       return ErrnoStatus("write", errno);
+     }
+-    if (written == 0) return Status::IOError("write returned zero");
++    if (written == 0)
++      return Status::IOError("write returned zero");
+     cursor += written;
+     remaining -= static_cast<size_t>(written);
+   }
+@@ -41,10 +43,12 @@ inline bool ReadAllAt(int fd, uint64_t offset, size_t length, void* out) {
+   while (remaining > 0) {
+     ssize_t got = ::pread(fd, cursor, remaining, static_cast<off_t>(offset));
+     if (got < 0) {
+-      if (errno == EINTR) continue;
++      if (errno == EINTR)
++        continue;
+       return false;
+     }
+-    if (got == 0) return false;
++    if (got == 0)
++      return false;
+     cursor += got;
+     offset += static_cast<uint64_t>(got);
+     remaining -= static_cast<size_t>(got);
+@@ -54,7 +58,8 @@ inline bool ReadAllAt(int fd, uint64_t offset, size_t length, void* out) {
+ 
+ inline Status FsyncFd(int fd) {
+   while (::fsync(fd) != 0) {
+-    if (errno == EINTR) continue;
++    if (errno == EINTR)
++      continue;
+     return ErrnoStatus("fsync", errno);
+   }
+   return Status::OK();
+@@ -62,31 +67,39 @@ inline Status FsyncFd(int fd) {
+ 
+ inline Status FsyncDir(const std::string& dir) {
+   int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+-  if (fd < 0) return ErrnoStatus("open dir " + dir, errno);
++  if (fd < 0)
++    return ErrnoStatus("open dir " + dir, errno);
+   Status status = FsyncFd(fd);
+   ::close(fd);
+   return status;
+ }
+ 
++inline Status RenameFileDurable(const std::string& final_path, const std::string& temp_path) {
++  if (::rename(temp_path.c_str(), final_path.c_str()) != 0) {
++    int err = errno;
++    ::unlink(temp_path.c_str());
++    return ErrnoStatus("rename " + temp_path, err);
++  }
++  std::filesystem::path parent = std::filesystem::path(final_path).parent_path();
++  if (parent.empty())
++    parent = ".";
++  return FsyncDir(parent.string());
++}
++
+ inline Status WriteFileDurable(const std::string& final_path, const std::string& temp_path,
+                                const std::string& contents) {
+   int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-  if (fd < 0) return ErrnoStatus("open " + temp_path, errno);
++  if (fd < 0)
++    return ErrnoStatus("open " + temp_path, errno);
+   Status status = WriteAll(fd, contents.data(), contents.size());
+-  if (status.ok()) status = FsyncFd(fd);
++  if (status.ok())
++    status = FsyncFd(fd);
+   ::close(fd);
+   if (!status.ok()) {
+     ::unlink(temp_path.c_str());
+     return status;
+   }
+-  if (::rename(temp_path.c_str(), final_path.c_str()) != 0) {
+-    int err = errno;
+-    ::unlink(temp_path.c_str());
+-    return ErrnoStatus("rename " + temp_path, err);
+-  }
+-  std::filesystem::path parent = std::filesystem::path(final_path).parent_path();
+-  if (parent.empty()) parent = ".";
+-  return FsyncDir(parent.string());
++  return RenameFileDurable(final_path, temp_path);
+ }
+ 
+ }  // namespace tideline
+diff --git a/src/sst.cc b/src/sst.cc
+index 4c4c418..c4d437f 100644
+--- a/src/sst.cc
++++ b/src/sst.cc
+@@ -6,8 +6,8 @@
+ 
+ #include <algorithm>
+ #include <cstring>
+-#include <filesystem>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "fs_util.h"
+@@ -15,24 +15,137 @@
+ namespace tideline {
+ namespace {
+ 
+-constexpr char kSstMagic[8] = {'T', 'L', 'S', 'S', 'T', '0', '0', '1'};
++constexpr char kSstMagic[8] = {'T', 'L', 'S', 'S', 'T', '0', '0', '2'};
++constexpr uint32_t kFooterMagic = 0x544C464Eu;
++constexpr size_t kFooterBytes = 24;
++constexpr size_t kBlockRecords = 48;
+ constexpr size_t kReadBufferBytes = 1u << 16;
++constexpr size_t kWriteBufferBytes = 1u << 20;
+ 
+ void AppendU32(std::string* out, uint32_t value) {
+   out->append(reinterpret_cast<const char*>(&value), 4);
+ }
+ 
+-// Sequential reader over a shared file descriptor using pread, so it never disturbs other
+-// readers of the same Sst.
+-class BufferedRecordReader {
++void AppendU64(std::string* out, uint64_t value) {
++  out->append(reinterpret_cast<const char*>(&value), 8);
++}
++
++// Buffered writer for record sections.
++class OutBuffer {
++ public:
++  explicit OutBuffer(int fd) : fd_(fd) {}
++
++  Status AppendRecord(const std::string& key, const MemEntry& entry) {
++    if (!status_.ok())
++      return status_;
++    char header[9];
++    uint32_t key_len = static_cast<uint32_t>(key.size());
++    uint32_t value_len = static_cast<uint32_t>(entry.value.size());
++    std::memcpy(header, &key_len, 4);
++    std::memcpy(header + 4, &value_len, 4);
++    header[8] = entry.deleted ? 1 : 0;
++    buffer_.append(header, sizeof(header));
++    buffer_.append(key);
++    buffer_.append(entry.value);
++    if (buffer_.size() >= kWriteBufferBytes)
++      return Flush();
++    return Status::OK();
++  }
++
++  Status Flush() {
++    if (!status_.ok())
++      return status_;
++    if (!buffer_.empty()) {
++      status_ = WriteAll(fd_, buffer_.data(), buffer_.size());
++      buffer_.clear();
++    }
++    return status_;
++  }
++
++ private:
++  int fd_;
++  std::string buffer_;
++  Status status_;
++};
++
++// Writes the index and footer, fsyncs and atomically installs the finished table.
++Status FinishTable(int fd, const std::vector<Sst::IndexEntry>& index, uint64_t index_offset,
++                   const std::string& final_path, const std::string& temp_path) {
++  std::string bytes;
++  bytes.reserve(index.size() * 28);
++  for (const Sst::IndexEntry& entry : index) {
++    AppendU32(&bytes, static_cast<uint32_t>(entry.first_key.size()));
++    bytes.append(entry.first_key);
++    AppendU64(&bytes, entry.offset);
++  }
++  Status status = WriteAll(fd, bytes.data(), bytes.size());
++  if (status.ok()) {
++    char footer[kFooterBytes] = {};
++    uint32_t block_count = static_cast<uint32_t>(index.size());
++    uint32_t footer_magic = kFooterMagic;
++    std::memcpy(footer, &index_offset, 8);
++    std::memcpy(footer + 8, &block_count, 4);
++    std::memcpy(footer + 12, &footer_magic, 4);
++    status = WriteAll(fd, footer, sizeof(footer));
++  }
++  if (status.ok())
++    status = FsyncFd(fd);
++  ::close(fd);
++  if (!status.ok()) {
++    ::unlink(temp_path.c_str());
++    return status;
++  }
++  return RenameFileDurable(final_path, temp_path);
++}
++
++}  // namespace
++
++class SstIterator::Reader {
+  public:
+-  BufferedRecordReader(int fd, uint64_t offset) : fd_(fd), file_pos_(offset) {}
++  Reader(int fd, uint64_t start, uint64_t end) : fd_(fd), file_pos_(start), end_(end) {}
+ 
++  bool Next(std::string* key, MemEntry* entry, bool* ok) {
++    *ok = true;
++    std::string header;
++    if (!ReadBytes(4, &header))
++      return false;
++    uint32_t key_len = 0;
++    std::memcpy(&key_len, header.data(), 4);
++    if (!ReadBytes(4, &header)) {
++      *ok = false;
++      return false;
++    }
++    uint32_t value_len = 0;
++    std::memcpy(&value_len, header.data(), 4);
++    if (!ReadBytes(1, &header)) {
++      *ok = false;
++      return false;
++    }
++    const bool deleted = header[0] != 0;
++    if (key_len == 0 || key_len > kMaxKeyBytes || value_len > kMaxValueBytes) {
++      *ok = false;
++      return false;
++    }
++    if (!ReadBytes(key_len, key)) {
++      *ok = false;
++      return false;
++    }
++    entry->value.clear();
++    if (value_len > 0 && !ReadBytes(value_len, &entry->value)) {
++      *ok = false;
++      return false;
++    }
++    entry->deleted = deleted;
++    return true;
++  }
++
++ private:
+   bool ReadBytes(size_t count, std::string* out) {
+     out->clear();
+     while (count > 0) {
+       if (buffer_pos_ == buffer_len_) {
+-        if (!Fill()) return false;
++        if (!Fill())
++          return false;
+       }
+       const size_t take = std::min(count, buffer_len_ - buffer_pos_);
+       out->append(buffer_.data() + buffer_pos_, take);
+@@ -42,10 +155,13 @@ class BufferedRecordReader {
+     return true;
+   }
+ 
+- private:
+   bool Fill() {
+-    ssize_t got = ::pread(fd_, buffer_.data(), buffer_.size(), static_cast<off_t>(file_pos_));
+-    if (got <= 0) return false;
++    if (file_pos_ >= end_)
++      return false;
++    const size_t want = static_cast<size_t>(std::min<uint64_t>(buffer_.size(), end_ - file_pos_));
++    const ssize_t got = ::pread(fd_, buffer_.data(), want, static_cast<off_t>(file_pos_));
++    if (got <= 0)
++      return false;
+     buffer_pos_ = 0;
+     buffer_len_ = static_cast<size_t>(got);
+     file_pos_ += static_cast<uint64_t>(got);
+@@ -54,71 +170,70 @@ class BufferedRecordReader {
+ 
+   int fd_;
+   uint64_t file_pos_;
++  uint64_t end_;
+   std::vector<char> buffer_ = std::vector<char>(kReadBufferBytes);
+   size_t buffer_pos_ = 0;
+   size_t buffer_len_ = 0;
+ };
+ 
+-bool ReadRecord(BufferedRecordReader* reader, std::string* key, MemEntry* entry, bool* ok) {
+-  *ok = true;
+-  std::string header;
+-  if (!reader->ReadBytes(4, &header)) return false;  // clean end of table
+-  uint32_t key_len = 0;
+-  std::memcpy(&key_len, header.data(), 4);
+-  if (!reader->ReadBytes(4, &header)) {
+-    *ok = false;
+-    return false;
+-  }
+-  uint32_t value_len = 0;
+-  std::memcpy(&value_len, header.data(), 4);
+-  if (!reader->ReadBytes(1, &header)) {
+-    *ok = false;
+-    return false;
+-  }
+-  const bool deleted = header[0] != 0;
+-  if (key_len == 0 || key_len > kMaxKeyBytes || value_len > kMaxValueBytes) {
+-    *ok = false;
+-    return false;
+-  }
+-  if (!reader->ReadBytes(key_len, key)) {
+-    *ok = false;
++SstIterator::SstIterator() = default;
++SstIterator::~SstIterator() = default;
++SstIterator::SstIterator(SstIterator&&) noexcept = default;
++SstIterator& SstIterator::operator=(SstIterator&&) noexcept = default;
++
++bool SstIterator::Next() {
++  if (!valid_ || !reader_) {
++    valid_ = false;
+     return false;
+   }
+-  entry->value.clear();
+-  if (value_len > 0 && !reader->ReadBytes(value_len, &entry->value)) {
+-    *ok = false;
++  bool ok = true;
++  if (!reader_->Next(&key_, &entry_, &ok)) {
++    valid_ = false;
+     return false;
+   }
+-  entry->deleted = deleted;
+   return true;
+ }
+ 
+-}  // namespace
+-
+ Sst::~Sst() {
+-  if (fd_ >= 0) ::close(fd_);
++  if (fd_ >= 0)
++    ::close(fd_);
+ }
+ 
+ Status Sst::WriteFile(const std::string& final_path, const std::string& temp_path,
+                       const MemMap& entries) {
+-  std::string contents;
+-  size_t approx = 8;
+-  for (const auto& [key, entry] : entries) approx += 9 + key.size() + entry.value.size();
+-  contents.reserve(approx);
+-  contents.append(kSstMagic, 8);
+-  for (const auto& [key, entry] : entries) {
+-    AppendU32(&contents, static_cast<uint32_t>(key.size()));
+-    AppendU32(&contents, static_cast<uint32_t>(entry.value.size()));
+-    contents.push_back(entry.deleted ? 1 : 0);
+-    contents.append(key);
+-    contents.append(entry.value);
+-  }
+-  return WriteFileDurable(final_path, temp_path, contents);
++  int out = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (out < 0)
++    return ErrnoStatus("open " + temp_path, errno);
++  Status status = WriteAll(out, kSstMagic, 8);
++  OutBuffer buffer(out);
++  uint64_t offset = 8;
++  std::vector<IndexEntry> index;
++  size_t count = 0;
++  if (status.ok()) {
++    for (const auto& [key, entry] : entries) {
++      if (count % kBlockRecords == 0)
++        index.push_back(IndexEntry{key, offset});
++      status = buffer.AppendRecord(key, entry);
++      if (!status.ok())
++        break;
++      offset += 9 + key.size() + entry.value.size();
++      ++count;
++    }
++  }
++  if (status.ok())
++    status = buffer.Flush();
++  if (!status.ok()) {
++    ::close(out);
++    ::unlink(temp_path.c_str());
++    return status;
++  }
++  return FinishTable(out, index, offset, final_path, temp_path);
+ }
+ 
+ std::shared_ptr<Sst> Sst::Open(const std::string& path) {
+   int fd = ::open(path.c_str(), O_RDONLY);
+-  if (fd < 0) return nullptr;
++  if (fd < 0)
++    return nullptr;
+   char magic[8];
+   if (!ReadAllAt(fd, 0, 8, magic) || std::memcmp(magic, kSstMagic, 8) != 0) {
+     ::close(fd);
+@@ -127,82 +242,230 @@ std::shared_ptr<Sst> Sst::Open(const std::string& path) {
+   return std::shared_ptr<Sst>(new Sst(path, fd));
+ }
+ 
+-Status Sst::Get(const std::string& key, MemEntry* out, bool* found) const {
+-  // A baseline table may hold concatenated, unsorted runs, so scan all records and keep the
+-  // last match (the newest run is always appended last).
++Status Sst::EnsureIndex() const {
++  std::lock_guard<std::mutex> lock(load_mu_);
++  if (loaded_)
++    return load_status_;
++  loaded_ = true;
++  load_status_ = Status::OK();
++  struct stat st {};
++  if (::fstat(fd_, &st) != 0) {
++    load_status_ = ErrnoStatus("fstat " + path_, errno);
++    return load_status_;
++  }
++  const uint64_t size = static_cast<uint64_t>(st.st_size);
++  if (size < 8 + kFooterBytes) {
++    load_status_ = Status::Corruption("truncated sst " + path_);
++    return load_status_;
++  }
++  unsigned char footer[kFooterBytes];
++  if (!ReadAllAt(fd_, size - kFooterBytes, kFooterBytes, footer)) {
++    load_status_ = Status::Corruption("cannot read sst footer " + path_);
++    return load_status_;
++  }
++  uint64_t index_offset = 0;
++  uint32_t block_count = 0;
++  uint32_t footer_magic = 0;
++  std::memcpy(&index_offset, footer, 8);
++  std::memcpy(&block_count, footer + 8, 4);
++  std::memcpy(&footer_magic, footer + 12, 4);
++  if (footer_magic != kFooterMagic || index_offset < 8 || index_offset > size - kFooterBytes) {
++    load_status_ = Status::Corruption("bad sst footer " + path_);
++    return load_status_;
++  }
++  records_end_ = index_offset;
++  const uint64_t index_bytes = size - kFooterBytes - index_offset;
++  std::string raw(static_cast<size_t>(index_bytes), '\0');
++  if (index_bytes > 0 && !ReadAllAt(fd_, index_offset, raw.size(), raw.data())) {
++    load_status_ = Status::Corruption("cannot read sst index " + path_);
++    return load_status_;
++  }
++  index_.clear();
++  index_.reserve(block_count);
++  size_t pos = 0;
++  for (uint32_t i = 0; i < block_count; ++i) {
++    if (pos + 4 > raw.size()) {
++      load_status_ = Status::Corruption("truncated sst index " + path_);
++      return load_status_;
++    }
++    uint32_t key_len = 0;
++    std::memcpy(&key_len, raw.data() + pos, 4);
++    pos += 4;
++    if (key_len == 0 || key_len > kMaxKeyBytes || pos + key_len + 8 > raw.size()) {
++      load_status_ = Status::Corruption("bad sst index " + path_);
++      return load_status_;
++    }
++    IndexEntry entry;
++    entry.first_key.assign(raw.data() + pos, key_len);
++    pos += key_len;
++    std::memcpy(&entry.offset, raw.data() + pos, 8);
++    pos += 8;
++    if (entry.offset < 8 || entry.offset >= records_end_) {
++      load_status_ = Status::Corruption("bad sst block offset " + path_);
++      return load_status_;
++    }
++    index_.push_back(std::move(entry));
++  }
++  if (pos != raw.size()) {
++    load_status_ = Status::Corruption("bad sst index size " + path_);
++    return load_status_;
++  }
++  return load_status_;
++}
++
++Status Sst::Get(std::string_view key, MemEntry* out, bool* found) const {
+   *found = false;
+-  BufferedRecordReader reader(fd_, 8);
+-  while (true) {
+-    std::string record_key;
+-    MemEntry entry;
+-    bool ok = true;
+-    if (!ReadRecord(&reader, &record_key, &entry, &ok)) {
+-      if (!ok) return Status::Corruption("truncated sst " + path_);
+-      break;
++  Status status = EnsureIndex();
++  if (!status.ok())
++    return status;
++  if (index_.empty())
++    return Status::OK();
++  size_t lo = 0;
++  size_t hi = index_.size();
++  while (lo < hi) {
++    const size_t mid = (lo + hi) / 2;
++    if (index_[mid].first_key <= key) {
++      lo = mid + 1;
++    } else {
++      hi = mid;
+     }
+-    if (record_key == key) {
+-      *out = std::move(entry);
++  }
++  if (lo == 0)
++    return Status::OK();
++  const uint64_t start = index_[lo - 1].offset;
++  const uint64_t end = (lo < index_.size()) ? index_[lo].offset : records_end_;
++  if (end <= start || end > records_end_) {
++    return Status::Corruption("bad sst block range " + path_);
++  }
++  std::string block(static_cast<size_t>(end - start), '\0');
++  if (!ReadAllAt(fd_, start, block.size(), block.data())) {
++    return Status::Corruption("cannot read sst block " + path_);
++  }
++  size_t pos = 0;
++  while (pos + 9 <= block.size()) {
++    uint32_t key_len = 0;
++    uint32_t value_len = 0;
++    std::memcpy(&key_len, block.data() + pos, 4);
++    std::memcpy(&value_len, block.data() + pos + 4, 4);
++    const bool deleted = block[pos + 8] != 0;
++    pos += 9;
++    if (key_len == 0 || key_len > kMaxKeyBytes || value_len > kMaxValueBytes ||
++        pos + key_len + value_len > block.size()) {
++      return Status::Corruption("truncated sst record " + path_);
++    }
++    if (std::string_view(block.data() + pos, key_len) == key) {
++      out->value.assign(block.data() + pos + key_len, value_len);
++      out->deleted = deleted;
+       *found = true;
++      return Status::OK();
+     }
++    pos += key_len + value_len;
+   }
++  if (pos != block.size())
++    return Status::Corruption("trailing sst bytes " + path_);
+   return Status::OK();
+ }
+ 
+-Status Sst::ConcatFiles(const std::string& final_path, const std::string& temp_path,
+-                        const std::vector<std::shared_ptr<Sst>>& sources) {
++Status Sst::MakeIterator(std::string_view start, SstIterator* out) const {
++  *out = SstIterator();
++  Status status = EnsureIndex();
++  if (!status.ok())
++    return status;
++  if (index_.empty())
++    return Status::OK();
++  size_t lo = 0;
++  size_t hi = index_.size();
++  while (lo < hi) {
++    const size_t mid = (lo + hi) / 2;
++    if (index_[mid].first_key <= start) {
++      lo = mid + 1;
++    } else {
++      hi = mid;
++    }
++  }
++  const size_t block = (lo == 0) ? 0 : lo - 1;
++  const uint64_t begin = index_[block].offset;
++  auto reader = std::make_unique<SstIterator::Reader>(fd_, begin, records_end_);
++  std::string key;
++  MemEntry entry;
++  bool ok = true;
++  while (reader->Next(&key, &entry, &ok)) {
++    if (key >= start) {
++      out->sst_ = shared_from_this();
++      out->reader_ = std::move(reader);
++      out->key_ = std::move(key);
++      out->entry_ = std::move(entry);
++      out->valid_ = true;
++      return Status::OK();
++    }
++  }
++  return Status::OK();
++}
++
++Status Sst::MergeFiles(const std::string& final_path, const std::string& temp_path,
++                       const std::vector<std::shared_ptr<Sst>>& sources) {
+   int out = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+-  if (out < 0) return ErrnoStatus("open " + temp_path, errno);
++  if (out < 0)
++    return ErrnoStatus("open " + temp_path, errno);
+   Status status = WriteAll(out, kSstMagic, 8);
+-  std::vector<char> buffer(kReadBufferBytes);
++  std::vector<SstIterator> iters;
++  iters.reserve(sources.size());
+   for (const auto& source : sources) {
+-    if (!status.ok()) break;
+-    struct stat st {};
+-    if (::fstat(source->fd(), &st) != 0) {
+-      status = Status::IOError("cannot stat source table");
++    SstIterator it;
++    status = source->MakeIterator("", &it);
++    if (!status.ok())
+       break;
++    if (it.Valid())
++      iters.push_back(std::move(it));
++  }
++  OutBuffer buffer(out);
++  uint64_t offset = 8;
++  std::vector<IndexEntry> index;
++  size_t count = 0;
++  while (status.ok()) {
++    const std::string* min_key = nullptr;
++    for (const SstIterator& it : iters) {
++      if (it.Valid() && (min_key == nullptr || it.key() < *min_key))
++        min_key = &it.key();
+     }
+-    uint64_t offset = 8;
+-    const uint64_t size = static_cast<uint64_t>(st.st_size);
+-    while (offset < size && status.ok()) {
+-      const size_t chunk =
+-          static_cast<size_t>(std::min<uint64_t>(buffer.size(), size - offset));
+-      if (!ReadAllAt(source->fd(), offset, chunk, buffer.data())) {
+-        status = Status::IOError("cannot read source table");
+-        break;
++    if (min_key == nullptr)
++      break;
++    std::string key = *min_key;
++    int winner = -1;
++    for (size_t i = 0; i < iters.size(); ++i) {
++      if (iters[i].Valid() && iters[i].key() == key)
++        winner = static_cast<int>(i);
++    }
++    if (winner >= 0) {
++      const bool deleted = iters[static_cast<size_t>(winner)].entry().deleted;
++      std::string value;
++      if (!deleted)
++        value = iters[static_cast<size_t>(winner)].entry().value;
++      for (SstIterator& it : iters) {
++        if (it.Valid() && it.key() == key)
++          it.Next();
++      }
++      if (!deleted) {
++        if (count % kBlockRecords == 0)
++          index.push_back(IndexEntry{key, offset});
++        MemEntry entry;
++        entry.value = std::move(value);
++        status = buffer.AppendRecord(key, entry);
++        if (!status.ok())
++          break;
++        offset += 9 + key.size() + entry.value.size();
++        ++count;
+       }
+-      status = WriteAll(out, buffer.data(), chunk);
+-      offset += chunk;
+     }
+   }
+-  if (status.ok()) status = FsyncFd(out);
+-  ::close(out);
++  if (status.ok())
++    status = buffer.Flush();
+   if (!status.ok()) {
++    ::close(out);
+     ::unlink(temp_path.c_str());
+     return status;
+   }
+-  if (::rename(temp_path.c_str(), final_path.c_str()) != 0) {
+-    int err = errno;
+-    ::unlink(temp_path.c_str());
+-    return ErrnoStatus("rename " + temp_path, err);
+-  }
+-  std::filesystem::path parent = std::filesystem::path(final_path).parent_path();
+-  if (parent.empty()) parent = ".";
+-  return FsyncDir(parent.string());
+-}
+-
+-Status Sst::ForEach(const std::function<bool(const std::string&, const MemEntry&)>& fn) const {
+-  BufferedRecordReader reader(fd_, 8);
+-  while (true) {
+-    std::string record_key;
+-    MemEntry entry;
+-    bool ok = true;
+-    if (!ReadRecord(&reader, &record_key, &entry, &ok)) {
+-      if (!ok) return Status::Corruption("truncated sst " + path_);
+-      break;
+-    }
+-    if (!fn(record_key, entry)) break;
+-  }
+-  return Status::OK();
++  return FinishTable(out, index, offset, final_path, temp_path);
+ }
+ 
+ }  // namespace tideline
+diff --git a/src/sst.h b/src/sst.h
+index 9f18dfe..9bb2666 100644
+--- a/src/sst.h
++++ b/src/sst.h
+@@ -1,11 +1,13 @@
+-// Baseline sorted table format: plain sequence of records, no index and no filters.
++// Indexed sorted table format with a sparse block index and streaming merge.
+ #pragma once
+ 
+ #include <cstdint>
+ #include <functional>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "tideline/tideline.h"
+@@ -17,32 +19,87 @@ struct MemEntry {
+   bool deleted = false;
+ };
+ 
+-using MemMap = std::map<std::string, MemEntry>;
++using MemMap = std::map<std::string, MemEntry, std::less<>>;
++
++class Sst;
++
++// Forward-only iterator over the records of one table. It is positioned at the first key
++// greater than or equal to the requested start key.
++class SstIterator {
++ public:
++  SstIterator();
++  ~SstIterator();
++  SstIterator(SstIterator&&) noexcept;
++  SstIterator& operator=(SstIterator&&) noexcept;
++  SstIterator(const SstIterator&) = delete;
++  SstIterator& operator=(const SstIterator&) = delete;
++
++  bool Valid() const {
++    return valid_;
++  }
++  const std::string& key() const {
++    return key_;
++  }
++  const MemEntry& entry() const {
++    return entry_;
++  }
++  // Advances to the next record. Returns false when the table is exhausted.
++  bool Next();
++
++ private:
++  friend class Sst;
++  class Reader;
++
++  std::shared_ptr<const Sst> sst_;
++  std::unique_ptr<Reader> reader_;
++  std::string key_;
++  MemEntry entry_;
++  bool valid_ = false;
++};
+ 
+ // An Sst keeps its file descriptor open for its whole lifetime, so readers that still hold a
+ // shared_ptr (for example snapshots) keep working even after the file is unlinked.
+-class Sst {
++class Sst : public std::enable_shared_from_this<Sst> {
+  public:
++  struct IndexEntry {
++    std::string first_key;
++    uint64_t offset = 0;
++  };
++
++  // Writes sorted, unique entries as a new table.
+   static Status WriteFile(const std::string& final_path, const std::string& temp_path,
+                           const MemMap& entries);
++  // Merges sorted tables (oldest first) into one sorted table, keeping the newest value for
++  // duplicated keys and dropping tombstones.
++  static Status MergeFiles(const std::string& final_path, const std::string& temp_path,
++                           const std::vector<std::shared_ptr<Sst>>& sources);
+   static std::shared_ptr<Sst> Open(const std::string& path);
+   ~Sst();
+   Sst(const Sst&) = delete;
+   Sst& operator=(const Sst&) = delete;
+ 
+-  Status Get(const std::string& key, MemEntry* out, bool* found) const;
+-  Status ForEach(const std::function<bool(const std::string&, const MemEntry&)>& fn) const;
+-  // Writes one table holding the record sections of sources in the given order. Used by the
+-  // baseline compaction, which simply concatenates tables instead of merging them.
+-  static Status ConcatFiles(const std::string& final_path, const std::string& temp_path,
+-                            const std::vector<std::shared_ptr<Sst>>& sources);
+-  const std::string& path() const { return path_; }
+-  int fd() const { return fd_; }
++  Status Get(std::string_view key, MemEntry* out, bool* found) const;
++  // Creates an iterator positioned at the first record with key >= start.
++  Status MakeIterator(std::string_view start, SstIterator* out) const;
++
++  const std::string& path() const {
++    return path_;
++  }
++  int fd() const {
++    return fd_;
++  }
+ 
+  private:
+   Sst(std::string path, int fd) : path_(std::move(path)), fd_(fd) {}
++  Status EnsureIndex() const;
++
+   std::string path_;
+   int fd_ = -1;
++  mutable std::mutex load_mu_;
++  mutable bool loaded_ = false;
++  mutable Status load_status_;
++  mutable uint64_t records_end_ = 0;
++  mutable std::vector<IndexEntry> index_;
+ };
+ 
+ }  // namespace tideline
+diff --git a/src/wal.cc b/src/wal.cc
+index 2445b82..5dcd517 100644
+--- a/src/wal.cc
++++ b/src/wal.cc
+@@ -1,11 +1,13 @@
+ #include "wal.h"
+ 
+ #include <fcntl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <string>
+-#include <vector>
++#include <utility>
+ 
+ #include "crc32.h"
+ #include "fs_util.h"
+@@ -15,13 +17,20 @@ namespace {
+ 
+ constexpr uint32_t kWalMagic = 0x544C4231u;  // "1BLT" little endian
+ constexpr size_t kHeaderBytes = 4 + 4 + 8 + 4;
++constexpr size_t kSeqOffset = 8;
+ constexpr uint32_t kMaxPayloadBytes = 64u * 1024u * 1024u;
+ 
+-void AppendU32(std::string* out, uint32_t value) { out->append(reinterpret_cast<const char*>(&value), 4); }
+-void AppendU64(std::string* out, uint64_t value) { out->append(reinterpret_cast<const char*>(&value), 8); }
++void AppendU32(std::string* out, uint32_t value) {
++  out->append(reinterpret_cast<const char*>(&value), 4);
++}
++
++void AppendU64(std::string* out, uint64_t value) {
++  out->append(reinterpret_cast<const char*>(&value), 8);
++}
+ 
+ bool ReadU32(const std::string& in, size_t* pos, uint32_t* value) {
+-  if (*pos + 4 > in.size()) return false;
++  if (*pos + 4 > in.size())
++    return false;
+   std::memcpy(value, in.data() + *pos, 4);
+   *pos += 4;
+   return true;
+@@ -44,16 +53,22 @@ std::string EncodePayload(const WriteBatch& batch) {
+ bool DecodePayload(const std::string& payload, WriteBatch* batch) {
+   size_t pos = 0;
+   uint32_t count = 0;
+-  if (!ReadU32(payload, &pos, &count)) return false;
+-  if (count > kMaxBatchOps) return false;
++  if (!ReadU32(payload, &pos, &count))
++    return false;
++  if (count > kMaxBatchOps)
++    return false;
+   for (uint32_t i = 0; i < count; ++i) {
+-    if (pos + 1 + 4 + 4 > payload.size()) return false;
++    if (pos + 1 + 4 + 4 > payload.size())
++      return false;
+     bool deleted = payload[pos++] != 0;
+     uint32_t key_len = 0;
+     uint32_t value_len = 0;
+-    if (!ReadU32(payload, &pos, &key_len) || !ReadU32(payload, &pos, &value_len)) return false;
+-    if (key_len == 0 || key_len > kMaxKeyBytes || value_len > kMaxValueBytes) return false;
+-    if (pos + key_len + value_len > payload.size()) return false;
++    if (!ReadU32(payload, &pos, &key_len) || !ReadU32(payload, &pos, &value_len))
++      return false;
++    if (key_len == 0 || key_len > kMaxKeyBytes || value_len > kMaxValueBytes)
++      return false;
++    if (pos + key_len + value_len > payload.size())
++      return false;
+     std::string key(payload.data() + pos, key_len);
+     pos += key_len;
+     std::string value(payload.data() + pos, value_len);
+@@ -69,40 +84,143 @@ bool DecodePayload(const std::string& payload, WriteBatch* batch) {
+ 
+ }  // namespace
+ 
+-Wal::~Wal() { Close(); }
++Wal::~Wal() {
++  Close();
++}
+ 
+ Status Wal::Open(const std::string& dir) {
+   path_ = dir + "/wal.log";
+-  fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+-  if (fd_ < 0) return ErrnoStatus("open " + path_, errno);
+   return Status::OK();
+ }
+ 
+-void Wal::Close() {
+-  if (fd_ >= 0) {
+-    ::close(fd_);
+-    fd_ = -1;
+-  }
+-}
+-
+-Status Wal::Truncate() {
+-  if (fd_ < 0) return Status::OK();
+-  if (::ftruncate(fd_, 0) != 0) return ErrnoStatus("ftruncate " + path_, errno);
+-  return FsyncFd(fd_);
+-}
+-
+-Status Wal::AppendBatch(const WriteBatch& batch, uint64_t seq, bool sync) {
++std::string Wal::EncodeRecord(const WriteBatch& batch) {
+   std::string payload = EncodePayload(batch);
+   std::string record;
+   record.reserve(kHeaderBytes + payload.size());
+   AppendU32(&record, kWalMagic);
+   AppendU32(&record, Crc32(payload.data(), payload.size()));
++  uint64_t seq = 0;
+   AppendU64(&record, seq);
+   AppendU32(&record, static_cast<uint32_t>(payload.size()));
+   record.append(payload);
+-  Status status = WriteAll(fd_, record.data(), record.size());
+-  if (!status.ok() || !sync) return status;
+-  return FsyncFd(fd_);
++  return record;
++}
++
++void Wal::SetSequence(std::string* record, uint64_t seq) {
++  std::memcpy(record->data() + kSeqOffset, &seq, 8);
++}
++
++Status Wal::Append(std::string record, bool sync, uint64_t* ticket) {
++  std::lock_guard<std::mutex> lock(mu_);
++  if (has_error_)
++    return error_;
++  if (fd_ < 0) {
++    fd_ = ::open(path_.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (fd_ < 0) {
++      has_error_ = true;
++      error_ = ErrnoStatus("open " + path_, errno);
++      return error_;
++    }
++  }
++  ++last_ticket_;
++  if (sync)
++    max_sync_ticket_ = last_ticket_;
++  if (ticket != nullptr)
++    *ticket = last_ticket_;
++  pending_.push_back(std::move(record));
++  return Status::OK();
++}
++
++Status Wal::Wait(uint64_t ticket, bool sync) {
++  std::unique_lock<std::mutex> lock(mu_);
++  while (true) {
++    if (has_error_)
++      return error_;
++    if (sync ? (durable_ticket_ >= ticket) : (written_ticket_ >= ticket))
++      return Status::OK();
++    if (io_busy_) {
++      cv_.wait(lock);
++      continue;
++    }
++    bool has_data = !pending_.empty();
++    bool need_sync = false;
++    uint64_t target = 0;
++    if (has_data) {
++      target = last_ticket_;
++      need_sync = max_sync_ticket_ > durable_ticket_ && max_sync_ticket_ <= target;
++    } else if (sync && written_ticket_ >= ticket) {
++      target = written_ticket_;
++      need_sync = true;
++    } else {
++      cv_.wait(lock);
++      continue;
++    }
++    io_busy_ = true;
++    std::deque<std::string> data;
++    if (has_data)
++      data.swap(pending_);
++    const int fd = fd_;
++    lock.unlock();
++    Status status = Status::OK();
++    for (const std::string& record : data) {
++      status = WriteAll(fd, record.data(), record.size());
++      if (!status.ok())
++        break;
++    }
++    if (status.ok() && need_sync)
++      status = FsyncFd(fd);
++    lock.lock();
++    io_busy_ = false;
++    if (status.ok()) {
++      written_ticket_ = std::max(written_ticket_, target);
++      if (need_sync)
++        durable_ticket_ = std::max(durable_ticket_, target);
++    } else {
++      has_error_ = true;
++      error_ = status;
++    }
++    cv_.notify_all();
++    if (!status.ok())
++      return status;
++  }
++}
++
++Status Wal::Reset() {
++  std::unique_lock<std::mutex> lock(mu_);
++  if (has_error_)
++    return error_;
++  cv_.wait(lock, [this] { return !io_busy_; });
++  pending_.clear();
++  written_ticket_ = last_ticket_;
++  durable_ticket_ = last_ticket_;
++  const int fd = fd_;
++  if (fd < 0)
++    return Status::OK();
++  io_busy_ = true;
++  lock.unlock();
++  Status status = Status::OK();
++  if (::ftruncate(fd, 0) != 0) {
++    status = ErrnoStatus("ftruncate " + path_, errno);
++  } else {
++    status = FsyncFd(fd);
++  }
++  lock.lock();
++  io_busy_ = false;
++  if (!status.ok()) {
++    has_error_ = true;
++    error_ = status;
++  }
++  cv_.notify_all();
++  return status;
++}
++
++void Wal::Close() {
++  std::unique_lock<std::mutex> lock(mu_);
++  cv_.wait(lock, [this] { return !io_busy_; });
++  if (fd_ >= 0) {
++    ::close(fd_);
++    fd_ = -1;
++  }
+ }
+ 
+ Status Wal::Replay(const std::string& path,
+@@ -110,16 +228,19 @@ Status Wal::Replay(const std::string& path,
+                    uint64_t* max_seq) {
+   int fd = ::open(path.c_str(), O_RDONLY);
+   if (fd < 0) {
+-    if (errno == ENOENT) return Status::OK();
++    if (errno == ENOENT)
++      return Status::OK();
+     return ErrnoStatus("open " + path, errno);
+   }
+   uint64_t file_size = 0;
+   struct stat st {};
+-  if (::fstat(fd, &st) == 0) file_size = static_cast<uint64_t>(st.st_size);
++  if (::fstat(fd, &st) == 0)
++    file_size = static_cast<uint64_t>(st.st_size);
+   uint64_t offset = 0;
+   while (offset + kHeaderBytes <= file_size) {
+     unsigned char header[kHeaderBytes];
+-    if (!ReadAllAt(fd, offset, kHeaderBytes, header)) break;
++    if (!ReadAllAt(fd, offset, kHeaderBytes, header))
++      break;
+     uint32_t magic = 0;
+     std::memcpy(&magic, header, 4);
+     uint32_t crc = 0;
+@@ -128,15 +249,21 @@ Status Wal::Replay(const std::string& path,
+     std::memcpy(&seq, header + 8, 8);
+     uint32_t payload_len = 0;
+     std::memcpy(&payload_len, header + 16, 4);
+-    if (magic != kWalMagic || payload_len > kMaxPayloadBytes) break;
+-    if (offset + kHeaderBytes + payload_len > file_size) break;
++    if (magic != kWalMagic || payload_len > kMaxPayloadBytes)
++      break;
++    if (offset + kHeaderBytes + payload_len > file_size)
++      break;
+     std::string payload(payload_len, '\0');
+-    if (!ReadAllAt(fd, offset + kHeaderBytes, payload_len, payload.data())) break;
+-    if (Crc32(payload.data(), payload.size()) != crc) break;
++    if (!ReadAllAt(fd, offset + kHeaderBytes, payload_len, payload.data()))
++      break;
++    if (Crc32(payload.data(), payload.size()) != crc)
++      break;
+     WriteBatch batch;
+-    if (!DecodePayload(payload, &batch)) break;
++    if (!DecodePayload(payload, &batch))
++      break;
+     apply(seq, batch);
+-    if (max_seq != nullptr && seq + batch.Count() > *max_seq) *max_seq = seq + batch.Count();
++    if (max_seq != nullptr && seq + batch.Count() > *max_seq)
++      *max_seq = seq + batch.Count();
+     offset += kHeaderBytes + payload_len;
+   }
+   ::close(fd);
+diff --git a/src/wal.h b/src/wal.h
+index 6b4ac5d..03f3555 100644
+--- a/src/wal.h
++++ b/src/wal.h
+@@ -1,8 +1,12 @@
+-// Baseline write-ahead log. One append-only file, one record per WriteBatch.
++// Write-ahead log with group commit: records are queued in memory and written together so
++// concurrent synchronous writers share fsync calls.
+ #pragma once
+ 
++#include <condition_variable>
+ #include <cstdint>
++#include <deque>
+ #include <functional>
++#include <mutex>
+ #include <string>
+ 
+ #include "tideline/tideline.h"
+@@ -16,11 +20,21 @@ class Wal {
+   Wal(const Wal&) = delete;
+   Wal& operator=(const Wal&) = delete;
+ 
++  // Remembers the directory; the log file is opened lazily on the first append.
+   Status Open(const std::string& dir);
+-  Status AppendBatch(const WriteBatch& batch, uint64_t seq, bool sync);
+-  Status Truncate();
++  // Queues one framed record. The file descriptor is opened here when needed.
++  Status Append(std::string record, bool sync, uint64_t* ticket);
++  // Blocks until the record with "ticket" reached the OS, and the device when sync is true.
++  Status Wait(uint64_t ticket, bool sync);
++  // Discards every queued record. Only valid when all of them are already durable elsewhere.
++  Status Reset();
+   void Close();
+ 
++  // Builds a framed record for the batch with a zero sequence field.
++  static std::string EncodeRecord(const WriteBatch& batch);
++  // Patches the sequence number into a record built by EncodeRecord.
++  static void SetSequence(std::string* record, uint64_t seq);
++
+   // Replays complete, checksum-valid batch records from path. Stops cleanly at the first torn
+   // or corrupt tail record. max_seq receives the highest sequence number observed.
+   static Status Replay(const std::string& path,
+@@ -28,6 +42,16 @@ class Wal {
+                        uint64_t* max_seq);
+ 
+  private:
++  std::mutex mu_;
++  std::condition_variable cv_;
++  std::deque<std::string> pending_;
++  uint64_t last_ticket_ = 0;
++  uint64_t written_ticket_ = 0;
++  uint64_t durable_ticket_ = 0;
++  uint64_t max_sync_ticket_ = 0;
++  bool io_busy_ = false;
++  bool has_error_ = false;
++  Status error_;
+   int fd_ = -1;
+   std::string path_;
+ };

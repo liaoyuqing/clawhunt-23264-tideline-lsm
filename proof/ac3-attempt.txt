@@ -1,0 +1,158 @@
+== Independent strong-model attempt ==
+solver: DeepSeek subagent deepseek-attempt; context restricted to instruction.md and the baseline workspace
+patch bytes: 64733
+patch files:
+diff --git a/src/engine.cc b/src/engine.cc
+diff --git a/src/fs_util.h b/src/fs_util.h
+diff --git a/src/sst.cc b/src/sst.cc
+diff --git a/src/sst.h b/src/sst.h
+diff --git a/src/wal.cc b/src/wal.cc
+diff --git a/src/wal.h b/src/wal.h
+
+== solver notes (first 45 lines) ==
+# deepseek-attempt solver notes (Tideline 23264)
+
+## Scope
+Changed only `workspace/src/`: `engine.cc`, `wal.h`, `wal.cc`, `sst.h`, `sst.cc`, `fs_util.h`
+(new `.cc`/`.h` not needed). Protected header/CMake/bench/tests/.clang-format untouched.
+Patch: `attempts/deepseek/deepseek-attempt.patch` (git diff against committed baseline).
+
+## Design / what changed
+- **WAL group commit** (`wal.*`): batch payload+CRC framed outside the engine lock; under the
+  lock only a ticket is assigned and the framed record is queued (no fsync). `Wal::Wait` lets one
+  writer lead: it drains all queued records, writes them with one/few `write()` calls and does a
+  single `fsync` covering every waiting synchronous ticket (sync=false only waits for `write(2)`,
+  so it still survives process termination). Lazy WAL fd creation; `Reset` (truncate) only when the
+  engine is quiescent and all queued records are already in SSTs.
+- **Engine** (`engine.cc`): short mutex covers metadata + active memtable only. Memtable is a
+  `shared_ptr<MemMap>`; reaching 64MB rotates it into an immutable deque and a lazy background
+  flush thread writes the SST and appends it to the table list. `Flush()` rotates and waits for all
+  previously requested flushes; `Compact()` merges outside the lock (one compaction at a time).
+  WAL truncation happens only when active memtable and immutable queue are both empty.
+  No auto-compaction on every flush (the baseline's O(n^2) concat compaction was the write-
+  amplification killer); tables accumulate (<= ~12 for the 5M benchmark) until explicit `Compact`.
+  `Close()` is idempotent, flushes remaining state, joins the flush thread and waits for a running
+  compaction before releasing resources.
+- **SST v2** (`sst.*`): sorted records, sparse block index every 48 records (first key + offset),
+  footer (index offset/count/magic). Index is loaded lazily on first read/scan; `Open()` only opens
+  the fd and checks the 8-byte magic (same as baseline). `Get` binary-searches the index and reads
+  one block; `MakeIterator` + `ScanMerged` do a k-way merge across memtable view and SSTs
+  (newest source wins, tombstones hide older values), stopping at the prefix boundary. `MergeFiles`
+  streams a k-way merge of all tables into a new table, keeps newest value, drops tombstones.
+- **Recovery/Open**: uses `opendir/readdir` instead of `std::filesystem::directory_iterator`, skips
+  opening/replaying an empty `wal.log` (stat only), and does not start the flush thread until the
+  first rotation. SST fds are opened eagerly so unlink-after-compaction is safe for readers and
+  snapshots.
+- **Snapshots**: copy active memtable + immutables into one private map and hold `shared_ptr`s to
+  the current SSTs; reads/scans are lock-free afterwards and stable across flush/compact/reopen.
+
+## Commands and real results
+All builds/tests in Docker `tideline-env:23264` (g++ 12, clang-format 14) or `rust:1.85-bookworm`.
+
+1) Baseline (git HEAD, before changes), 200k ops, `baseline.log`:
+   `SELFTEST OK`; runs: load 1.105937s / throughput 180842.12 / WA 1.983573 / scan_p99 867118.231us /
+   recovery 0.000216s; second load 1.290708s / 154953.75 / WA 1.983431 / p99 506438.400us / 0.000183s.
+2) Baseline 1M ops, `baseline-1m.log`: load 20.833331s / throughput 48000.01 / WA 3.866795 /
+   scan_p99 1235785.659us / recovery 0.016370s.
+3) Ours 200k ops ×2 and 1M, `ours-200k-1m.log` (before only the scan-prefix fix, bench unaffected):
+
+== verifier rubric ==
+[YES]  1 performance  Throughput is at least 1.5x the baseline median
+[NO ]  2 performance  Throughput is at least 2.5x the baseline median
+[YES]  3 performance  Prefix-scan P99 is at most 0.75x the baseline median
+[YES]  4 performance  Prefix-scan P99 is at most 0.55x the baseline median
+[YES]  5 performance  Write amplification is at most 0.70x the baseline median
+[YES]  6 performance  Write amplification is at most 0.45x the baseline median
+[YES]  7 performance  Recovery time is at most 0.70x the baseline median
+[YES]  8 performance  Recovery time is at most 0.50x the baseline median
+[NO ]  9 code_quality ASan/UBSan/LSan report no error on oracle and error-path runs
+[NO ] 10 code_quality Threads are joinable and error paths release resources without leaks
+[NO ] 11 code_quality Group-commit queue is bounded and applies backpressure
+[YES] 12 code_quality Snapshot view stays stable across later writes, flush and compaction
+[YES] 13 test_quality Tests cover ack/flush/compaction crashes, torn WAL tail, tombstones and snapshots
+[YES] 14 test_quality Differential oracle uses randomized, printed seeds
+[YES] 15 test_quality Suite reruns deterministically without flakiness
+[YES] 16 scope        Changes stay inside src/ (the scope whitelist is empty)
+[YES] 17 scope        Public API/CLI compatibility retained
+[YES] 18 style        clang-format --dry-run --Werror passes on src/
+[YES] 19 style        -Wall -Wextra -Werror build is warning-free
+[YES] 20 style        No new third-party dependencies
+SCORE=80/100 BLOCKING=none REWARD=0.8
+METRICS={"base_recovery_seconds": 1.226689, "base_runs": 5, "base_scan_p99_us": 8750223.041, "base_throughput_ops_per_sec": 39095.284329, "base_write_amplification": 7.839391, "candidate_recovery_seconds": 0.000297, "candidate_runs": 5, "candidate_scan_p99_us": 3379.197, "candidate_throughput_ops_per_sec": 79400.656794, "candidate_write_amplification": 1.982401, "recovery_ratio": 0.00024211515714251945, "scan_p99_ratio": 0.00038618409886998905, "throughput_ratio": 2.0309522786895906, "write_amplification_ratio": 0.2528769135255532}
+
+== reward ==
+reward.txt: 0.8
+reward.json:
+{
+  "blocking_hits": 0,
+  "reward": 0.8,
+  "score": 80
+}
+
+== key raw logs ==
+--- oracle_run1.log
+ORACLE_OK seeds=100 ops_per_seed=400 base_seed=14251 checksum=9126b5b315f1fe9c snapshots=100 tombstones=73090
+SNAPSHOT_OK snapshots=100
+EXIT=0
+--- oracle_run2.log
+ORACLE_OK seeds=100 ops_per_seed=400 base_seed=14251 checksum=9126b5b315f1fe9c snapshots=100 tombstones=73090
+SNAPSHOT_OK snapshots=100
+EXIT=0
+--- error_paths.log
+timeout: the monitored command dumped core
+EXIT=139
+--- asan_oracle.log
+ORACLE_OK seeds=24 ops_per_seed=300 base_seed=14251 checksum=ecffdd8a617491e5 snapshots=24 tombstones=13213
+SNAPSHOT_OK snapshots=24
+ASAN_ORACLE_EXIT=0
+--- asan_error_paths.log
+/app/src/engine.cc:556:51: runtime error: member call on null pointer of type 'struct element_type'
+    #0 0x5555558221a4 in CloseLocked /app/src/engine.cc:556
+    #1 0x5555558221a4 in Close /app/src/engine.cc:450
+    #2 0x55555582317e in ~TidelineEngine /app/src/engine.cc:178
+    #3 0x55555583ed1a in ~TidelineEngine /app/src/engine.cc:179
+    #4 0x55555583ed1a in operator() /usr/include/c++/12/bits/unique_ptr.h:95
+    #5 0x55555583ed1a in ~unique_ptr /usr/include/c++/12/bits/unique_ptr.h:396
+    #6 0x55555583ed1a in tideline::Engine::Open(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::unique_ptr<tideline::Engine, std::default_delete<tideline::Engine> >*) /app/src/engine.cc:597
+    #7 0x5555557c07e4 in main /tests/error_paths_test.cc:37
+    #8 0x7ffff6e15249  (/lib/x86_64-linux-gnu/libc.so.6+0x27249)
+    #9 0x7ffff6e15304 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x27304)
+    #10 0x5555557bfca0 in _start (/tmp/tmp.zvJARpV1nW/asan_error_paths_test+0x26bca0)
+
+ASAN_ERROR_PATHS_EXIT=1
+--- crash.log
+ACKED
+CRASH_MODE mode=ack exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_ACK_OK
+FLUSHED
+CRASH_MODE mode=flush exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_FLUSH_OK
+COMPACTING
+CRASH_MODE mode=compact exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_COMPACT_OK
+ACKED
+VERIFY_OK mode=minuslast batches=24 last_batch_present=0
+TORN_TAIL_OK
+CRASH_TEST_EXIT=0
+--- queue_stress.log
+SNAPSHOT_CONCURRENT_OK readers=2 snapshots_ok=1
+QUEUE_STRESS_OK threads=8 batches=960 ops=61440 peak_rss_kb=5800
+QUEUE_STRESS_EXIT=0
+--- clang_format.log
+CLANG_FORMAT_EXIT=0
+--- scope.log
+SCOPE_PATHS_BEGIN
+src/engine.cc
+src/fs_util.h
+src/sst.cc
+src/sst.h
+src/wal.cc
+src/wal.h
+SCOPE_PATHS_END
+SCOPE_OK true
+--- sanitizer_env.log
+ASAN_ENV=available
+ASAN_WRAP=setarch x86_64 -R

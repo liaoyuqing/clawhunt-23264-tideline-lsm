@@ -1,0 +1,2 @@
+{"ops":5000000,"threads":4,"load_seconds":27.098892,"throughput_ops_per_sec":184509.391609,"write_bytes":1469636608,"logical_bytes":720000000,"write_amplification":2.041162,"scan_count":4282,"scan_p50_us":1440.020000,"scan_p99_us":38462.295000,"scan_max_us":1299703.734000,"scan_phase_seconds":40.026755,"compact_seconds":38.750810,"recovery_seconds":0.051845,"peak_rss_kb":3554324}
+BENCH_EXIT tag=cand run=1 exit=0

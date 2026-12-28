@@ -1,0 +1,6 @@
+CMakeLists.txt: OK
+include/tideline/tideline.h: OK
+bench/tideline_bench.cc: OK
+tests/selftest.cc: OK
+.clang-format: OK
+PROTECTED_OK

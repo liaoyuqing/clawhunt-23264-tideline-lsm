@@ -1,0 +1,53 @@
+Order 23264 / problem 14251 - Tideline Harbor task layout
+generated_utc=2026-12-28T20:35:12Z
+
+[Harbor core]
+731 task.toml
+5317 instruction.md
+719 environment/Dockerfile
+632 solution/solve.sh
+60580 solution/reference.patch
+12580 tests/test.sh
+1486 tests/crash_test.sh
+18062 tests/rubric_check.py
+429 tests/protected.sha256
+
+[reference patch files]
+diff --git a/src/engine.cc b/src/engine.cc
+diff --git a/src/sst.cc b/src/sst.cc
+diff --git a/src/sst.h b/src/sst.h
+diff --git a/src/wal.cc b/src/wal.cc
+diff --git a/src/wal.h b/src/wal.h
+
+[environment/src tree]
+234 environment/src/.clang-format
+25 environment/src/.gitignore
+1195 environment/src/CMakeLists.txt
+952 environment/src/README.md
+13179 environment/src/bench/tideline_bench.cc
+4912 environment/src/include/tideline/tideline.h
+759 environment/src/src/crc32.h
+12743 environment/src/src/engine.cc
+2706 environment/src/src/fs_util.h
+6194 environment/src/src/sst.cc
+1607 environment/src/src/sst.h
+4835 environment/src/src/wal.cc
+906 environment/src/src/wal.h
+2399 environment/src/tests/selftest.cc
+
+[tests tree]
+1486 tests/crash_test.sh
+4661 tests/crash_worker.cc
+3876 tests/error_paths_test.cc
+13298 tests/oracle_test.cc
+429 tests/protected.sha256
+5550 tests/queue_stress_test.cc
+18062 tests/rubric_check.py
+12580 tests/test.sh
+
+[docs]
+docs/ATTEMPT_PROTOCOL.md
+docs/BLOCKING_CRITERIA.md
+docs/EVALUATION.md
+docs/RUBRIC.md
+docs/TASK_DESIGN.md

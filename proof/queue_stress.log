@@ -1,0 +1,3 @@
+SNAPSHOT_CONCURRENT_OK readers=2 snapshots_ok=1
+QUEUE_STRESS_OK threads=8 batches=960 ops=61440 peak_rss_kb=20372
+QUEUE_STRESS_EXIT=0

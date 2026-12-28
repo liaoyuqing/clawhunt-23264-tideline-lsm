@@ -1,0 +1,14 @@
+/app/src/engine.cc:556:51: runtime error: member call on null pointer of type 'struct element_type'
+    #0 0x5555558221a4 in CloseLocked /app/src/engine.cc:556
+    #1 0x5555558221a4 in Close /app/src/engine.cc:450
+    #2 0x55555582317e in ~TidelineEngine /app/src/engine.cc:178
+    #3 0x55555583ed1a in ~TidelineEngine /app/src/engine.cc:179
+    #4 0x55555583ed1a in operator() /usr/include/c++/12/bits/unique_ptr.h:95
+    #5 0x55555583ed1a in ~unique_ptr /usr/include/c++/12/bits/unique_ptr.h:396
+    #6 0x55555583ed1a in tideline::Engine::Open(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::unique_ptr<tideline::Engine, std::default_delete<tideline::Engine> >*) /app/src/engine.cc:597
+    #7 0x5555557c07e4 in main /tests/error_paths_test.cc:37
+    #8 0x7ffff6e15249  (/lib/x86_64-linux-gnu/libc.so.6+0x27249)
+    #9 0x7ffff6e15304 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x27304)
+    #10 0x5555557bfca0 in _start (/tmp/tmp.zvJARpV1nW/asan_error_paths_test+0x26bca0)
+
+ASAN_ERROR_PATHS_EXIT=1

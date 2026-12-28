@@ -1,0 +1,16 @@
+ACKED
+CRASH_MODE mode=ack exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_ACK_OK
+FLUSHED
+CRASH_MODE mode=flush exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_FLUSH_OK
+COMPACTING
+CRASH_MODE mode=compact exit=137
+VERIFY_OK mode=full batches=24 keys=384
+CRASH_COMPACT_OK
+ACKED
+VERIFY_OK mode=minuslast batches=24 last_batch_present=0
+TORN_TAIL_OK
+CRASH_TEST_EXIT=0
